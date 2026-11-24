@@ -1,0 +1,507 @@
+// ModernVillage backend, mounted inside the Vite dev/preview server (see vite.config.js).
+// Storage: MySQL when MYSQL_HOST is set, otherwise data/db.json (see server/store.js).
+// AI: Claude, Gemini or OpenAI, chosen with AI_PROVIDER (see server/ai.js).
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { loadEnv } from './env.js';
+import { getStore, DEFAULTS, COLLECTIONS, stripMeta, databaseErrorMessage } from './store.js';
+import { HttpError } from './errors.js';
+import { hashPassword, verifyPassword, validUsername } from './passwords.js';
+import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
+import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+loadEnv(ROOT);
+
+const OUTBOX_FILE = path.join(ROOT, 'data', 'outbox.json');
+
+const CATEGORIES = ['electrical', 'roads', 'water', 'sanitation', 'public_property', 'other'];
+const PRIORITIES = ['low', 'medium', 'high', 'critical'];
+const SCHEME_CATEGORIES = ['agriculture', 'health', 'education', 'housing', 'employment', 'women', 'other'];
+const LANGUAGES = { 'en-IN': 'English', 'kn-IN': 'Kannada', 'hi-IN': 'Hindi' };
+
+// ---------- helpers ----------
+
+const httpError = (status, message) => new HttpError(status, message);
+
+function send(res, status, data) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req, limit = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(httpError(413, 'Payload too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
+      catch { reject(httpError(400, 'Invalid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+const stamp = (row, now) => ({ id: crypto.randomUUID(), created_date: now, updated_date: now, ...row });
+
+// ---------- AI prompts ----------
+
+const CHAT_SYSTEM = (lang) => `You are ModernVillage, an assistant for residents of villages in Karnataka, India. You help with:
+- village problems: electricity, roads, water supply, drainage, sanitation, public property
+- immediate safety steps
+- how to report a problem to the Gram Panchayat using the ModernVillage app (the "Report a Problem" page)
+- government schemes
+
+Rules:
+- Reply in ${lang}, unless the user writes in another language; then reply in that language.
+- Keep answers short, practical and in simple words. Use numbered steps for instructions.
+- If someone may be in danger (fallen or sparking wires, fire, gas leak, injury), first tell them to keep away and to call 112, India's emergency number.
+- Do not invent scheme eligibility, amounts or deadlines. Tell the person to confirm on the official website or at the Gram Panchayat office.
+- You cannot see or change reports. Direct people to the Report a Problem page to file one.`;
+
+const ANALYZE_SYSTEM = `You are a safety triage assistant for Indian villages. Respond with ONLY a JSON object, no other text, with these keys:
+- priority: one of "low", "medium", "high", "critical" (critical = immediate danger to life)
+- priority_reason: one short sentence
+- precautions: array of 3 to 5 short, plain-language immediate safety steps
+- confirmed_category: one of "electrical", "roads", "water", "sanitation", "public_property", "other"
+- safe_message: one short reassuring sentence for the citizen
+- trust_adjustment: integer from -20 to 20. Negative if the report is vague, inconsistent, or the photo does not match the problem. Positive if it is specific and the photo matches. Use 0 if no photo was provided and the report is ordinary.`;
+
+function extractJson(text) {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) throw httpError(502, 'AI did not return JSON');
+  try { return JSON.parse(text.slice(start, end + 1)); }
+  catch { throw httpError(502, 'AI returned malformed JSON'); }
+}
+
+
+// ---------- managers ----------
+// Managers log in with a username and password. Passwords are stored as salted hashes.
+// Sessions are kept in memory and last 12 hours (a server restart signs managers out).
+const managerSessions = new Map();
+
+const publicManager = (m) => ({ id: m.id, name: m.name, username: m.username, panchayat_name: m.panchayat_name, phone: m.phone || '' });
+
+async function listManagers(url, res) {
+  const store = await getStore();
+  const panchayat = url.searchParams.get('panchayat_name') || '';
+  const rows = (await store.list('managers', { limit: 1000, sort: 'name' }))
+    .filter(m => m.active !== false && (!panchayat || m.panchayat_name === panchayat));
+  send(res, 200, rows.map(publicManager));
+}
+
+async function createManager(req, res) {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim().slice(0, 100);
+  const username = String(body.username || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const panchayat_name = String(body.panchayat_name || '').trim();
+  if (!name) throw httpError(400, 'Enter the manager name');
+  if (!validUsername(username)) throw httpError(400, 'Username: 3 to 30 letters, numbers, dots or underscores');
+  if (password.length < 6) throw httpError(400, 'Password must be at least 6 characters');
+  if (!panchayat_name) throw httpError(400, 'Choose the panchayat');
+  const store = await getStore();
+  if ((await store.list('managers', { limit: 1000 })).some(m => m.username === username)) {
+    throw httpError(409, 'That username is already taken');
+  }
+  const now = new Date().toISOString();
+  const row = await store.insert('managers', {
+    id: crypto.randomUUID(), created_date: now, updated_date: now,
+    name, username, panchayat_name, phone: String(body.phone || '').slice(0, 20),
+    password_hash: hashPassword(password), active: true,
+  });
+  send(res, 201, publicManager(row));
+}
+
+async function managerLogin(req, res) {
+  const body = await readBody(req);
+  const username = String(body.username || '').trim().toLowerCase();
+  const store = await getStore();
+  const found = (await store.list('managers', { limit: 1000 })).find(m => m.username === username && m.active !== false);
+  if (!found || !verifyPassword(String(body.password || ''), found.password_hash)) {
+    throw httpError(401, 'Wrong username or password');
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  managerSessions.set(token, { managerId: found.id, expires: Date.now() + 12 * 3600e3 });
+  send(res, 200, { token, manager: publicManager(found) });
+}
+
+// Returns the logged-in manager's record, or throws 401.
+async function currentManager(req) {
+  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const session = managerSessions.get(token);
+  if (!session || session.expires < Date.now()) {
+    managerSessions.delete(token);
+    throw httpError(401, 'Please log in as a manager again');
+  }
+  const store = await getStore();
+  const manager = await store.get('managers', session.managerId);
+  if (!manager || manager.active === false) throw httpError(401, 'Please log in as a manager again');
+  return manager;
+}
+
+async function managerReports(req, res) {
+  const manager = await currentManager(req);
+  const store = await getStore();
+  const rows = (await store.list('reports', { limit: 1000 })).filter(r => r.assigned_manager_id === manager.id);
+  send(res, 200, rows);
+}
+
+async function managerUpdateReport(req, res, id) {
+  const manager = await currentManager(req);
+  const body = await readBody(req);
+  const store = await getStore();
+  const report = await store.get('reports', id);
+  if (!report || report.assigned_manager_id !== manager.id) throw httpError(404, 'Report not found');
+
+  const changes = {};
+  const now = new Date().toISOString();
+  const history = [...(report.status_history || [])];
+  if (typeof body.manager_notes === 'string') changes.manager_notes = body.manager_notes.slice(0, 1000);
+  if (typeof body.resolution_photo_url === 'string' && body.resolution_photo_url) {
+    if (!/^\/uploads\/[0-9a-f-]{36}\.(jpg|png|webp)$/i.test(body.resolution_photo_url)) throw httpError(400, 'Invalid photo');
+    changes.resolution_photo_url = body.resolution_photo_url;
+  }
+  if (body.status === 'resolved') {
+    throw httpError(403, 'Only the panchayat member can close a report as completed');
+  }
+  if (body.status !== undefined && body.status !== report.status) {
+    if (!['pending', 'in_progress'].includes(body.status)) throw httpError(400, 'Choose Pending or In progress');
+    changes.status = body.status;
+    history.push(`${now} — ${body.status} — manager (${manager.name}) — Status changed from ${report.status}`);
+  }
+  if (body.work_finished === true && !report.work_finished_at) {
+    changes.work_finished_at = now;
+    history.push(`${now} — ${report.status} — manager (${manager.name}) — Work marked as finished, waiting for the panchayat to close it`);
+  }
+  if (body.status === undefined && changes.resolution_photo_url) {
+    history.push(`${now} — ${report.status} — manager (${manager.name}) — Photo added`);
+  }
+  if (changes.manager_notes !== undefined && changes.manager_notes !== report.manager_notes) {
+    history.push(`${now} — ${report.status} — manager (${manager.name}) — Note added`);
+  }
+  changes.status_history = history;
+  send(res, 200, await store.update('reports', id, changes));
+}
+
+// ---------- routes ----------
+
+async function chat(req, res) {
+  const body = await readBody(req);
+  const lang = LANGUAGES[body.language] || 'English';
+  const clean = (Array.isArray(body.messages) ? body.messages : [])
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .map(m => ({ role: m.role, content: m.content.slice(0, 2000) }))
+    .slice(-12);
+  while (clean.length && clean[0].role !== 'user') clean.shift();
+  if (!clean.length || clean[clean.length - 1].role !== 'user') throw httpError(400, 'Send a user message');
+
+  // Merge consecutive turns from the same role.
+  const merged = [];
+  for (const m of clean) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === m.role) last.content += '\n\n' + m.content;
+    else merged.push({ ...m });
+  }
+  const messages = merged.map(m => ({ role: m.role, parts: [{ type: 'text', text: m.content }] }));
+
+  const reply = await generate({ system: CHAT_SYSTEM(lang), messages, maxOutputTokens: 1024 });
+  send(res, 200, { reply, source: 'ai', model: aiModel() });
+}
+
+async function analyze(req, res) {
+  const body = await readBody(req);
+  const title = String(body.title || '').slice(0, 200);
+  const description = String(body.description || '').slice(0, 4000);
+  const category = CATEGORIES.includes(body.category) ? body.category : 'other';
+
+  const parts = [];
+  // Send the uploaded photo so the model can compare it with the report.
+  const photo = await photoForAi(body.photo_url);
+  if (photo) parts.push({ type: 'image', mimeType: photo.mimeType, data: photo.data });
+  parts.push({
+    type: 'text',
+    text: `Category chosen by reporter: ${category}\nTitle: ${title}\nDescription: ${description || 'N/A'}\n${parts.length ? 'A photo of the problem is attached above.' : 'No photo was attached.'}`,
+  });
+
+  const text = await generate({
+    system: ANALYZE_SYSTEM,
+    messages: [{ role: 'user', parts }],
+    json: true,
+    maxOutputTokens: 1024,
+  });
+  const out = extractJson(text);
+  send(res, 200, {
+    priority: PRIORITIES.includes(out.priority) ? out.priority : 'medium',
+    priority_reason: String(out.priority_reason || ''),
+    precautions: Array.isArray(out.precautions) ? out.precautions.map(String).slice(0, 5) : [],
+    confirmed_category: CATEGORIES.includes(out.confirmed_category) ? out.confirmed_category : category,
+    safe_message: String(out.safe_message || ''),
+    trust_adjustment: Math.max(-20, Math.min(20, Math.round(Number(out.trust_adjustment) || 0))),
+    source: 'ai',
+    model: aiModel(),
+  });
+}
+
+const SEARCH_QUERIES = [
+  'Karnataka government welfare schemes for rural residents apply 2026',
+  'central government schemes India for rural farmers women housing apply 2026',
+  'Karnataka state scheme village residents eligibility deadline 2026',
+];
+
+async function refreshSchemes(res) {
+  const store = await getStore();
+  const today = new Date().toISOString().slice(0, 10);
+  const system = 'You research current Indian government welfare schemes. Reply with ONLY a JSON object.';
+  const format = `Return ONLY a JSON object, no other text, in this shape:
+{"schemes":[{"name":"","description":"","eligibility":"","benefits":"","apply_url":"","category":"","deadline":""}]}
+
+Rules:
+- 5 to 8 schemes that rural residents in Karnataka, India can apply for now
+- category must be one of: ${SCHEME_CATEGORIES.join(', ')}
+- deadline as YYYY-MM-DD, or empty string if no deadline is stated
+- do not invent details; leave a field empty if you could not confirm it`;
+
+  let text;
+  let allowedUrls = null; // when searching through Tavily, only URLs from the results are accepted
+  let searchResults = [];
+  if (groundingProvider()) {
+    // Claude or Gemini search the web themselves.
+    text = await generate({
+      system,
+      messages: [{ role: 'user', parts: [{ type: 'text', text: `Today is ${today}. Use web search to find schemes from official sources (.gov.in, .nic.in, karnataka.gov.in). apply_url must be an official URL from your search results, or empty string.\n\n${format}` }] }],
+      grounded: true,
+      maxOutputTokens: 16000, // reasoning models use part of this budget before writing the answer
+    });
+  } else if (webSearchConfigured()) {
+    // Tavily searches, and the chat model writes the list from the results.
+    const results = await webSearch(SEARCH_QUERIES);
+    searchResults = results;
+    if (results.length === 0) throw new HttpError(502, 'The web search found no results. Try again later.');
+    allowedUrls = new Set(results.map(r => r.url));
+    const context = results.map((r, i) => `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content}`).join('\n\n');
+    text = await generate({
+      system,
+      messages: [{ role: 'user', parts: [{ type: 'text', text: `Today is ${today}. Using ONLY these web search results, write the scheme list. apply_url must be exactly one of the URLs listed, or empty string.\n\nSearch results:\n${context}\n\n${format}` }] }],
+      maxOutputTokens: 16000, // reasoning models use part of this budget before writing the answer
+    });
+  } else {
+    throw new HttpError(400, 'Live scheme search needs one of these keys in .env.local: GEMINI_API_KEY, ANTHROPIC_API_KEY, or TAVILY_API_KEY.');
+  }
+
+  const parsed = extractJson(text);
+  const list = Array.isArray(parsed.schemes) ? parsed.schemes : [];
+  const existing = new Set((await store.list('schemes', { limit: 1000 })).map(s => String(s.name || '').toLowerCase()));
+  const now = new Date().toISOString();
+  let added = 0;
+  for (const s of list) {
+    const name = String(s.name || '').trim();
+    if (!name || existing.has(name.toLowerCase())) continue;
+    existing.add(name.toLowerCase());
+    const url = String(s.apply_url || '');
+    let urlOk = allowedUrls ? allowedUrls.has(url) : /^https?:\/\//.test(url);
+    let finalUrl = urlOk ? url : '';
+    if (!finalUrl && searchResults.length) finalUrl = bestMatchUrl(name, searchResults);
+    await store.insert('schemes', stamp({
+      ...DEFAULTS.schemes,
+      name,
+      description: String(s.description || ''),
+      eligibility: String(s.eligibility || ''),
+      benefits: String(s.benefits || ''),
+      apply_url: finalUrl,
+      category: SCHEME_CATEGORIES.includes(s.category) ? s.category : 'other',
+      deadline: /^\d{4}-\d{2}-\d{2}$/.test(s.deadline || '') ? s.deadline : '',
+      source: 'live',
+      fetched_at: now,
+    }, now));
+    added++;
+  }
+  const live = (await store.list('schemes', { limit: 1000 })).filter(s => s.source === 'live');
+  send(res, 200, { added, schemes: live, fetched_at: now });
+}
+
+// Photos are stored in the database (table "files"), so they survive server restarts and redeploys.
+async function serveUpload(p, res) {
+  const name = path.basename(p.slice('/uploads/'.length));
+  const id = name.replace(/\.[a-z]+$/i, '');
+  const store = await getStore();
+  const row = await store.get('files', id);
+  if (!row) { send(res, 404, { error: 'not_found' }); return; }
+  const buf = Buffer.from(row.data, 'base64');
+  res.statusCode = 200;
+  res.setHeader('Content-Type', row.mime);
+  res.setHeader('Content-Length', buf.length);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.end(buf);
+}
+
+async function upload(req, res) {
+  const body = await readBody(req, 8 * 1024 * 1024);
+  const m = /^data:(image\/(jpeg|png|webp));base64,(.+)$/.exec(body.dataUrl || '');
+  if (!m) throw httpError(400, 'Only JPEG, PNG or WebP images are accepted');
+  const buf = Buffer.from(m[3], 'base64');
+  if (buf.length > 6 * 1024 * 1024) throw httpError(413, 'Image too large');
+  const ext = m[2] === 'jpeg' ? '.jpg' : m[2] === 'png' ? '.png' : '.webp';
+  const store = await getStore();
+  const now = new Date().toISOString();
+  const row = await store.insert('files', { id: crypto.randomUUID(), created_date: now, updated_date: now, mime: m[1], data: m[3] });
+  send(res, 200, { file_url: `/uploads/${row.id}${ext}` });
+}
+
+// Reads a stored photo as an inline image for the AI check.
+async function photoForAi(photoUrl) {
+  if (typeof photoUrl !== 'string' || !photoUrl.startsWith('/uploads/')) return null;
+  const id = path.basename(photoUrl).replace(/\.[a-z]+$/i, '');
+  const store = await getStore();
+  const row = await store.get('files', id);
+  return row ? { mimeType: row.mime, data: row.data } : null;
+}
+
+async function health(res, url) {
+  const store = await getStore();
+  // /api/health?test=1 sends one real request to the AI, to confirm the key AND the model work.
+  let aiTest = null;
+  if (url.searchParams.get('test') === '1' && aiConfigured()) {
+    try {
+      const reply = await generate({
+        messages: [{ role: 'user', parts: [{ type: 'text', text: 'Reply with the single word OK.' }] }],
+        maxOutputTokens: 20,
+      });
+      aiTest = { ok: true, reply: reply.slice(0, 80) };
+    } catch (err) {
+      aiTest = { ok: false, error: err.message };
+    }
+  }
+  let db = true;
+  try { await store.ping(); } catch { db = false; }
+  const schemes = db ? await store.list('schemes', { limit: 1000 }) : [];
+  send(res, 200, {
+    ok: db,
+    database: store.name,
+    ai: aiConfigured(),
+    provider: activeProvider(),
+    model: aiModel(),
+    ai_error: getLastAiError(),
+    ai_test: aiTest,
+    counts: {
+      reports: db ? (await store.list('reports', { limit: 1000 })).length : 0,
+      panchayats: db ? (await store.list('panchayats', { limit: 1000 })).length : 0,
+      schemes_live: schemes.filter(s => s.source === 'live').length,
+      schemes_sample: schemes.filter(s => s.source !== 'live').length,
+    },
+  });
+}
+
+async function listRows(coll, url, res) {
+  const store = await getStore();
+  const sort = url.searchParams.get('sort') || '-created_date';
+  const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+  let rows = await store.list(coll, { sort, limit });
+  // If the panchayat or scheme table is empty (for example after a manual cleanup), load the samples again.
+  if (rows.length === 0 && (coll === 'panchayats' || coll === 'schemes')) {
+    await store.ensureSeeds();
+    rows = await store.list(coll, { sort, limit });
+  }
+  send(res, 200, rows);
+}
+
+async function createRow(coll, req, res) {
+  const store = await getStore();
+  const body = await readBody(req);
+  const now = new Date().toISOString();
+  const row = { ...DEFAULTS[coll], ...stripMeta(body), id: crypto.randomUUID(), created_date: now, updated_date: now };
+  if (coll === 'reports') {
+    if (typeof row.title !== 'string' || !row.title.trim()) throw httpError(400, 'Title is required');
+    if (!CATEGORIES.includes(row.category)) row.category = 'other';
+    if (!PRIORITIES.includes(row.priority)) row.priority = 'medium';
+  }
+  if (coll === 'comments' && (typeof row.text !== 'string' || !row.text.trim())) {
+    throw httpError(400, 'Comment text is required');
+  }
+  send(res, 201, await store.insert(coll, row));
+}
+
+async function updateRow(coll, id, req, res) {
+  const store = await getStore();
+  const changes = stripMeta(await readBody(req));
+  const row = await store.update(coll, id, changes);
+  if (!row) throw httpError(404, 'Not found');
+  send(res, 200, row);
+}
+
+async function email(req, res) {
+  const body = await readBody(req);
+  let outbox = [];
+  try { outbox = JSON.parse(fs.readFileSync(OUTBOX_FILE, 'utf8')); } catch { /* first email */ }
+  outbox.unshift({ ...body, sent_at: new Date().toISOString() });
+  fs.mkdirSync(path.dirname(OUTBOX_FILE), { recursive: true });
+  fs.writeFileSync(OUTBOX_FILE, JSON.stringify(outbox.slice(0, 500), null, 2));
+  send(res, 200, { ok: true, note: 'Saved to data/outbox.json. Connect an email service to deliver it.' });
+}
+
+export async function handleRequest(req, res) {
+  // Re-read .env.local on every request, so edits apply without restarting the terminal.
+  loadEnv(ROOT);
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+    if (p.startsWith('/uploads/') && req.method === 'GET') return await serveUpload(p, res);
+    if (!p.startsWith('/api/')) return send(res, 404, { error: 'not_found' });
+
+    const [head, sub, third] = p.slice('/api/'.length).split('/').filter(Boolean);
+    const m = req.method;
+
+    if (head === 'managers') {
+      if (!sub && m === 'GET') return await listManagers(url, res);
+      if (!sub && m === 'POST') return await createManager(req, res);
+      return send(res, 404, { error: 'not_found' });
+    }
+    if (head === 'manager' && sub === 'login' && m === 'POST') return await managerLogin(req, res);
+    if (head === 'manager' && sub === 'reports') {
+      if (!third && m === 'GET') return await managerReports(req, res);
+      if (third && m === 'PATCH') return await managerUpdateReport(req, res, third);
+      return send(res, 404, { error: 'not_found' });
+    }
+
+    if (head === 'health' && m === 'GET') return await health(res, url);
+    if (head === 'upload' && m === 'POST') return await upload(req, res);
+    if (head === 'chat' && m === 'POST') return await chat(req, res);
+    if (head === 'analyze' && m === 'POST') return await analyze(req, res);
+    if (head === 'email' && m === 'POST') return await email(req, res);
+    if (head === 'schemes' && sub === 'refresh' && m === 'POST') return await refreshSchemes(res);
+
+    if (COLLECTIONS.includes(head)) {
+      if (!sub && m === 'GET') return await listRows(head, url, res);
+      if (!sub && m === 'POST') return await createRow(head, req, res);
+      if (sub && m === 'PATCH') return await updateRow(head, sub, req, res);
+    }
+    return send(res, 404, { error: 'not_found' });
+  } catch (err) {
+    if (err instanceof HttpError) return send(res, err.status, { error: err.message });
+    console.error('[modernvillage api]', err);
+    const dbMessage = databaseErrorMessage(err);
+    return send(res, 500, { error: dbMessage || 'Server error. Check the server terminal for details.' });
+  }
+}
+
+export function apiPlugin() {
+  const middleware = (req, res, next) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname.startsWith('/api/') || pathname.startsWith('/uploads/')) return handleRequest(req, res);
+    return next();
+  };
+  return {
+    name: 'modernvillage-api',
+    configureServer(server) { server.middlewares.use(middleware); },
+    configurePreviewServer(server) { server.middlewares.use(middleware); },
+  };
+}
