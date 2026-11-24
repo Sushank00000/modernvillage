@@ -122,7 +122,7 @@ export default function AllReports() {
                   onClick={() => setExpandedId(expandedId === report.id ? null : report.id)}
                 >
                   <div className="flex items-start gap-4">
-                    {report.photo_url && <img src={report.photo_url} alt="" className="h-16 w-16 flex-shrink-0 rounded-xl object-cover" />}
+                    {report.photo_url && <ImageZoom src={report.photo_url} alt="Problem photo" className="h-16 w-16 flex-shrink-0 rounded-xl object-cover" />}
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex items-center gap-2">
