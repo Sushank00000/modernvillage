@@ -12,7 +12,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.join(ROOT, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-export const COLLECTIONS = ['reports', 'comments', 'panchayats', 'schemes', 'files', 'managers'];
+export const COLLECTIONS = ['reports', 'comments', 'panchayats', 'schemes', 'files', 'managers', 'citizens'];
 
 export const DEFAULTS = {
   reports: {
@@ -24,6 +24,7 @@ export const DEFAULTS = {
   schemes: { is_active: true, state: 'Karnataka' },
   files: {},
   managers: { active: true },
+  citizens: {},
 };
 
 export function seedRows(coll, now) {
