@@ -15,7 +15,7 @@ import DigiPinLink from '@/components/DigiPinLink';
 import PanchayatStatus from '@/components/PanchayatStatus';
 import { usePanchayats } from '@/lib/usePanchayats';
 import { stampPhotoWithLocation } from '@/lib/photoWatermark';
-import { getReporterKey } from '@/lib/reporterKey';
+import { getCitizen } from '@/lib/citizenSession';
 import { haversineMeters, resolvePanchayat, distanceToOffice, officeCovers, formatDistance } from '@/lib/panchayatRouting';
 
 const CATEGORIES = [
@@ -158,7 +158,6 @@ export default function ReportProblem() {
       // 4. Save the report.
       await base44.entities.Report.create({
         ...form,
-        reporter_key: getReporterKey(),
         category: finalCategory,
         photo_url: photoUrl,
         priority: analysis.priority || 'medium',
@@ -218,6 +217,24 @@ export default function ReportProblem() {
       setStep('form');
     }
   };
+
+  const citizen = getCitizen();
+  if (!citizen) {
+    return (
+      <div className="min-h-screen bg-background pb-24 md:pb-6">
+        <AppNav />
+        <div className="mx-auto max-w-md px-4 py-16 text-center">
+          <h1 className="mb-3 text-2xl font-bold">Verify your email first</h1>
+          <p className="mb-6 text-sm text-muted-foreground">
+            To stop fake reports, every report must come from a verified email. Your email and mobile number are attached to the report and cannot be changed afterwards.
+          </p>
+          <Link to="/citizen-login" state={{ from: '/report' }}>
+            <Button className="bg-primary px-6 py-5 text-primary-foreground">Verify my email</Button>
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   if (step === 'result' && analysisResult) {
     return (
@@ -355,8 +372,8 @@ export default function ReportProblem() {
                 <Input placeholder="Name" value={form.reporter_name} onChange={e => setForm({ ...form, reporter_name: e.target.value })} />
               </div>
               <div className="space-y-2">
-                <Label>Phone Number</Label>
-                <Input placeholder="Mobile" value={form.reporter_phone} onChange={e => setForm({ ...form, reporter_phone: e.target.value })} />
+                <Label>Your phone (fixed for your account)</Label>
+                <Input value={citizen.phone_masked || ''} disabled />
               </div>
             </div>
           </div>
