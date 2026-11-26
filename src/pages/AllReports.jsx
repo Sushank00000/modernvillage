@@ -7,7 +7,7 @@ import AppNav from '@/components/AppNav';
 import ReportsMapView from '@/components/ReportsMapView';
 import EscalationTimer from '@/components/EscalationTimer';
 import DigiPinLink from '@/components/DigiPinLink';
-import { getReporterKey } from '@/lib/reporterKey';
+import { getCitizen, maskedTail } from '@/lib/citizenSession';
 import ImageZoom from '@/components/ImageZoom';
 import { Button } from '@/components/ui/button';
 import { timeAgo } from '@/lib/dateUtils';
@@ -15,8 +15,7 @@ import { PRIORITY_COLORS, STATUS_COLORS, CAT_ICONS } from '@/lib/reportStyles';
 
 // Voting and confirmation state is kept per browser so each person acts once.
 const readList = (key) => JSON.parse(localStorage.getItem(key) || '[]');
-const myKey = getReporterKey();
-const isMine = (r) => Boolean(r.reporter_key) && r.reporter_key === myKey;
+const isMine = (r) => { const c = getCitizen(); return Boolean(c && r.reporter_citizen_id) && r.reporter_citizen_id === c.id; };
 const isClosedByPanchayat = (r) => r.status === 'resolved' && r.resolved_by === 'panchayat';
 
 export default function AllReports() {
@@ -52,7 +51,7 @@ export default function AllReports() {
     const key = report.id + '_res';
     if (confirmedIds.includes(key)) return;
     const history = [...(report.status_history || []), `${new Date().toISOString()} — resolved — citizen — Citizen confirmed resolution`];
-    await base44.entities.Report.update(report.id, { resident_confirmed: true, status_history: history });
+    await base44.citizen.confirm(report.id);
     const updated = [...confirmedIds, key];
     setConfirmedIds(updated);
     localStorage.setItem('gramseva_confirmed', JSON.stringify(updated));
@@ -212,14 +211,9 @@ export default function AllReports() {
                             <span>GPS {report.latitude.toFixed(5)}, {report.longitude.toFixed(5)}{report.location_accuracy_m ? ` (±${report.location_accuracy_m} m)` : ''}</span>
                           </div>
                         )}
-                        {report.reporter_phone && <p>📞 {report.reporter_phone}</p>}
+                        {report.reporter_phone && <p>📞 Phone {maskedTail(report.reporter_phone)}</p>}
                       </div>
-                      {report.reporter_phone && (
-                        <div className="flex gap-2 pt-1">
-                          <a href={`tel:${report.reporter_phone}`}><Button size="sm" variant="outline">📞 Call Reporter</Button></a>
-                          <a href={`sms:${report.reporter_phone}`}><Button size="sm" variant="outline">💬 Message Reporter</Button></a>
-                        </div>
-                      )}
+
                     </div>
                   )}
                 </motion.div>
