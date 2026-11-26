@@ -9,6 +9,7 @@ import DigiPinGallery from '@/pages/DigiPinGallery';
 import PanchayatLogin from '@/pages/PanchayatLogin';
 import PanchayatDashboard from '@/pages/PanchayatDashboard';
 import ManagerLogin from '@/pages/ManagerLogin';
+import CitizenLogin from '@/pages/CitizenLogin';
 import ManagerDashboard from '@/pages/ManagerDashboard';
 import NotFound from '@/pages/NotFound';
 
@@ -25,6 +26,7 @@ export default function App() {
         <Route path="/digipin-gallery" element={<DigiPinGallery />} />
         <Route path="/panchayat-login" element={<PanchayatLogin />} />
         <Route path="/panchayat-dashboard" element={<PanchayatDashboard />} />
+        <Route path="/citizen-login" element={<CitizenLogin />} />
         <Route path="/manager-login" element={<ManagerLogin />} />
         <Route path="/manager-dashboard" element={<ManagerDashboard />} />
         <Route path="*" element={<NotFound />} />
