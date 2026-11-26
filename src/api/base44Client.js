@@ -5,6 +5,7 @@
 
 import { analyzeLocal, chatLocal } from '@/lib/localAI';
 import { compressImageToDataUrl } from '@/lib/imageUpload';
+import { getCitizenToken } from '@/lib/citizenSession';
 
 const POLL_MS = 4000;
 
@@ -68,7 +69,8 @@ function makeEntity(name) {
     },
 
     async create(data) {
-      const row = await request('POST', `/api/${coll}`, data);
+      // Reports are sent with the verified citizen's session; the server records the phone number.
+      const row = await request('POST', `/api/${coll}`, data, coll === 'reports' ? getCitizenToken() : undefined);
       if (known) known.set(row.id, row);
       emit({ type: 'create', data: row, id: row.id });
       return row;
@@ -113,6 +115,13 @@ export const base44 = {
   },
 
   // Managers, assigned by the panchayat. Passwords are never sent back to the browser.
+  citizen: {
+    requestOtp: (email, phone) => request('POST', '/api/citizen/otp', { email, phone }),
+    verify: (email, code) => request('POST', '/api/citizen/verify', { email, code }),
+    reports: () => request('GET', '/api/citizen/reports', undefined, getCitizenToken()),
+    confirm: (id) => request('POST', `/api/citizen/reports/${id}/confirm`, undefined, getCitizenToken()),
+  },
+
   managers: {
     list: (panchayatName) => request('GET', `/api/managers?panchayat_name=${encodeURIComponent(panchayatName || '')}`),
     create: (data) => request('POST', '/api/managers', data),
