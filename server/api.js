@@ -9,6 +9,7 @@ import { loadEnv } from './env.js';
 import { getStore, DEFAULTS, COLLECTIONS, stripMeta, databaseErrorMessage } from './store.js';
 import { HttpError } from './errors.js';
 import { hashPassword, verifyPassword, validUsername } from './passwords.js';
+import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, maskEmail } from './citizens.js';
 import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
 import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
 
@@ -430,9 +431,57 @@ async function createRow(coll, req, res) {
   send(res, 201, await store.insert(coll, row));
 }
 
+// Reports can only be created by a verified citizen. The phone number and citizen id come from the
+// session, so they cannot be typed in by the client.
+async function createCitizenReport(req, res) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  await checkDailyLimit(store, citizen.id);
+  const body = stripMeta(await readBody(req));
+  const now = new Date().toISOString();
+  const row = {
+    ...DEFAULTS.reports,
+    ...body,
+    id: crypto.randomUUID(),
+    created_date: now,
+    updated_date: now,
+    reporter_phone: citizen.phone,
+    reporter_email: citizen.email,
+    reporter_citizen_id: citizen.id,
+    email_verified: true,
+  };
+  delete row.reporter_key;
+  if (typeof row.title !== 'string' || !row.title.trim()) throw httpError(400, 'Title is required');
+  if (!CATEGORIES.includes(row.category)) row.category = 'other';
+  if (!PRIORITIES.includes(row.priority)) row.priority = 'medium';
+  send(res, 201, await store.insert('reports', row));
+}
+
+// The reporter confirms that the work is done. Only the citizen who made the report can do this.
+async function citizenConfirm(req, res, id) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  const report = await store.get('reports', id);
+  if (!report) throw httpError(404, 'Report not found');
+  if (report.reporter_citizen_id !== citizen.id) throw httpError(403, 'Only the person who reported can confirm this');
+  if (report.status !== 'resolved') throw httpError(400, 'The panchayat has not closed this report yet');
+  const now = new Date().toISOString();
+  const history = [...(report.status_history || []), `${now} — resolved — citizen — Reporter confirmed the work is done`];
+  send(res, 200, await store.update('reports', id, { resident_confirmed: true, status_history: history }));
+}
+
+async function citizenReports(req, res) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  const rows = (await store.list('reports', { limit: 1000 })).filter(r => r.reporter_citizen_id === citizen.id);
+  send(res, 200, rows);
+}
+
 async function updateRow(coll, id, req, res) {
   const store = await getStore();
   const changes = stripMeta(await readBody(req));
+  // Who reported a problem, and their phone number, can never be changed after submission.
+  for (const k of ['reporter_phone', 'reporter_email', 'reporter_citizen_id', 'reporter_key', 'email_verified', 'phone_verified']) delete changes[k];
   const row = await store.update(coll, id, changes);
   if (!row) throw httpError(404, 'Not found');
   send(res, 200, row);
@@ -460,6 +509,28 @@ export async function handleRequest(req, res) {
     const [head, sub, third] = p.slice('/api/'.length).split('/').filter(Boolean);
     const m = req.method;
 
+    // ---------- citizens: phone verification ----------
+    if (head === 'citizen') {
+      if (sub === 'otp' && m === 'POST') {
+        const body = await readBody(req);
+        return send(res, 200, await requestOtp({ email: body.email, phone: body.phone }));
+      }
+      if (sub === 'verify' && m === 'POST') {
+        const body = await readBody(req);
+        return send(res, 200, await verifyOtp({ email: body.email, code: body.code }, await getStore()));
+      }
+      if (sub === 'me' && m === 'GET') {
+        const c = await currentCitizen(req, await getStore());
+        return send(res, 200, { id: c.id, email_masked: maskEmail(c.email), phone_masked: maskPhone(c.phone) });
+      }
+      if (sub === 'reports' && !third && m === 'GET') return await citizenReports(req, res);
+      if (sub === 'reports' && third && url.pathname.endsWith('/confirm') && m === 'POST') {
+        return await citizenConfirm(req, res, third);
+      }
+      return send(res, 404, { error: 'not_found' });
+    }
+    if (head === 'citizens') return send(res, 404, { error: 'not_found' });
+
     if (head === 'managers') {
       if (!sub && m === 'GET') return await listManagers(url, res);
       if (!sub && m === 'POST') return await createManager(req, res);
@@ -481,6 +552,7 @@ export async function handleRequest(req, res) {
 
     if (COLLECTIONS.includes(head)) {
       if (!sub && m === 'GET') return await listRows(head, url, res);
+      if (head === 'reports' && !sub && m === 'POST') return await createCitizenReport(req, res);
       if (!sub && m === 'POST') return await createRow(head, req, res);
       if (sub && m === 'PATCH') return await updateRow(head, sub, req, res);
     }
