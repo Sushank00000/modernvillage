@@ -154,6 +154,7 @@ export default function PanchayatDashboard() {
   };
 
   const logout = () => {
+    base44.member.logout().catch(() => {});
     sessionStorage.removeItem('panchayat_auth');
     sessionStorage.removeItem('panchayat_name');
     sessionStorage.removeItem('panchayat_email');
