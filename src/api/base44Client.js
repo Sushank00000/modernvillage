@@ -124,12 +124,14 @@ export const base44 = {
     confirm: (id) => request('POST', `/api/citizen/reports/${id}/confirm`, undefined, getCitizenToken()),
     messages: () => request('GET', '/api/citizen/messages', undefined, getCitizenToken()),
     reply: (id, text) => request('POST', `/api/citizen/reports/${id}/messages`, { text }, getCitizenToken()),
+    logout: () => request('POST', '/api/citizen/logout', undefined, getCitizenToken()),
     editReport: (id, data) => request('PATCH', `/api/citizen/reports/${id}`, data, getCitizenToken()),
     deleteReport: (id) => request('DELETE', `/api/citizen/reports/${id}`, undefined, getCitizenToken()),
   },
 
   member: {
     login: (panchayat_name, password) => request('POST', '/api/member/login', { panchayat_name, password }),
+    logout: () => request('POST', '/api/member/logout', undefined, memberToken()),
     thread: (id) => request('GET', `/api/member/reports/${id}/messages`, undefined, memberToken()),
     send: (id, text) => request('POST', `/api/member/reports/${id}/messages`, { text }, memberToken()),
     strike: (id, reason) => request('POST', `/api/member/reports/${id}/strike`, { reason }, memberToken()),
