@@ -9,6 +9,7 @@ import EscalationTimer from '@/components/EscalationTimer';
 import DigiPinLink from '@/components/DigiPinLink';
 import { getCitizen, maskedTail } from '@/lib/citizenSession';
 import ImageZoom from '@/components/ImageZoom';
+import ContactReporter from '@/components/ContactReporter';
 import { Button } from '@/components/ui/button';
 import { timeAgo } from '@/lib/dateUtils';
 import { PRIORITY_COLORS, STATUS_COLORS, CAT_ICONS } from '@/lib/reportStyles';
@@ -147,6 +148,7 @@ export default function AllReports() {
                         {report.location && <span>📍 {report.location}</span>}
                         {report.panchayat_name && <span className="font-medium text-blue-700">🏛️ {report.panchayat_name}</span>}
                         {report.reporter_name && <span>👤 {report.reporter_name}</span>}
+                        <ContactReporter phone={report.reporter_phone} />
                         <span>🕐 {report.created_date ? timeAgo(report.created_date) : '-'}</span>
                       </div>
                       {isClosedByPanchayat(report) && (
@@ -212,7 +214,7 @@ export default function AllReports() {
                             <span>GPS {report.latitude.toFixed(5)}, {report.longitude.toFixed(5)}{report.location_accuracy_m ? ` (±${report.location_accuracy_m} m)` : ''}</span>
                           </div>
                         )}
-                        {report.reporter_phone && <p>📞 Phone {maskedTail(report.reporter_phone)}</p>}
+                        
                       </div>
 
                     </div>
