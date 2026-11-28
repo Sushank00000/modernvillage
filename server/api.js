@@ -588,6 +588,25 @@ async function health(res, url) {
   const store = await getStore();
   // /api/health?test=1 sends one real request to the AI, to confirm the key AND the model work.
   let aiTest = null;
+  let visionTest = null;
+  // /api/health?vision=1 sends a small test photo to the photo-reading model and reports the exact result.
+  if (url.searchParams.get('vision') === '1' && aiConfigured()) {
+    const model = process.env.VISION_MODEL || aiModel();
+    const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    try {
+      const reply = await generate({
+        model: process.env.VISION_MODEL || undefined,
+        messages: [{ role: 'user', parts: [
+          { type: 'image', mimeType: 'image/png', data: tinyPng },
+          { type: 'text', text: 'Is this an image? Reply with the single word OK.' },
+        ] }],
+        maxOutputTokens: 20,
+      });
+      visionTest = { ok: true, model, reply: reply.slice(0, 80) };
+    } catch (err) {
+      visionTest = { ok: false, model, error: err.message };
+    }
+  }
   if (url.searchParams.get('test') === '1' && aiConfigured()) {
     try {
       const reply = await generate({
@@ -610,6 +629,8 @@ async function health(res, url) {
     model: aiModel(),
     ai_error: getLastAiError(),
     ai_test: aiTest,
+    vision_model: process.env.VISION_MODEL || '(not set: the chat model is used for photos)',
+    vision_test: visionTest,
     counts: {
       reports: db ? (await store.list('reports', { limit: 1000 })).length : 0,
       panchayats: db ? (await store.list('panchayats', { limit: 1000 })).length : 0,
