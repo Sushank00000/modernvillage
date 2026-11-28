@@ -1,6 +1,6 @@
 import { Link, useLocation } from 'react-router-dom';
 import { useState } from 'react';
-import { Home, FileText, MessageSquare, Bell, BookOpen, Menu, X, MapPin } from 'lucide-react';
+import { Home, FileText, MessageSquare, Bell, BookOpen, Menu, X, MapPin, ClipboardList } from 'lucide-react';
 import NotificationBell from '@/components/NotificationBell';
 import { base44 } from '@/api/base44Client';
 import { getCitizen, clearCitizen } from '@/lib/citizenSession';
@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { path: '/', label: 'Home', icon: Home },
   { path: '/report', label: 'Report', icon: FileText },
   { path: '/all-reports', label: 'Reports', icon: BookOpen },
+  { path: '/my-reports', label: 'My Reports', icon: ClipboardList },
   { path: '/digipin-gallery', label: 'DIGIPIN', icon: MapPin },
   { path: '/chat', label: 'Chat', icon: MessageSquare },
   { path: '/schemes', label: 'Schemes', icon: Bell },
