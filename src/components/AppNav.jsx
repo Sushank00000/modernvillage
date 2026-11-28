@@ -2,6 +2,8 @@ import { Link, useLocation } from 'react-router-dom';
 import { useState } from 'react';
 import { Home, FileText, MessageSquare, Bell, BookOpen, Menu, X, MapPin } from 'lucide-react';
 import NotificationBell from '@/components/NotificationBell';
+import { base44 } from '@/api/base44Client';
+import { getCitizen, clearCitizen } from '@/lib/citizenSession';
 
 const NAV_ITEMS = [
   { path: '/', label: 'Home', icon: Home },
@@ -38,6 +40,19 @@ export default function AppNav() {
             ))}
           </div>
           <div className="flex items-center gap-1">
+            {getCitizen() && (
+              <button
+                onClick={async () => {
+                  try { await base44.citizen.logout(); } catch { /* already logged out on the server */ }
+                  clearCitizen();
+                  window.location.href = '/';
+                }}
+                className="rounded-lg px-3 py-1.5 text-sm font-medium hover:bg-white/10"
+                title="Log out of your account"
+              >
+                Log out
+              </button>
+            )}
             <NotificationBell />
             <button className="p-2 md:hidden" onClick={() => setMenuOpen(!menuOpen)} aria-label="Menu">
               {menuOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
