@@ -185,7 +185,6 @@ async function callOpenAI(model, { system, messages, json, maxOutputTokens }) {
       : { role: 'user', content: m.parts.map(toPart) });
   }
   const body = { model, messages: chatMessages, max_completion_tokens: maxOutputTokens };
-  if (json) body.response_format = { type: 'json_object' };
 
   const { ok, status, data } = await postJson(`${base}/v1/chat/completions`, {
     authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
