@@ -34,7 +34,7 @@ const CATEGORY_PRECAUTIONS = {
 };
 
 const CRITICAL_WORDS = ['spark', 'fire', 'burn', 'smoke', 'live wire', 'electrocut', 'shock', 'collapse', 'flood', 'gas leak', 'drown', 'injur', 'bleeding', 'snake', 'sinkhole'];
-const HIGH_WORDS = ['broken wire', 'hanging wire', 'wire down', 'pole', 'transformer', 'open manhole', 'manhole', 'contaminat', 'no water', 'sewage', 'overflow', 'blocked drain', 'pothole', 'crack', 'leak', 'power cut'];
+const HIGH_WORDS = ['accident', 'crash', 'collision', 'overturn', 'broken wire', 'hanging wire', 'wire down', 'pole', 'transformer', 'open manhole', 'manhole', 'contaminat', 'no water', 'sewage', 'overflow', 'blocked drain', 'pothole', 'crack', 'leak', 'power cut'];
 const LOW_WORDS = ['minor', 'small', 'faded', 'paint', 'cosmetic', 'slightly'];
 
 export function analyzeLocal({ category = 'other', title = '', description = '' } = {}) {
