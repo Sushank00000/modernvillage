@@ -437,11 +437,13 @@ async function checkReport({ category: c, title: t, description: d, photo_url })
 
   let photoChecked = Boolean(photo);
   let text;
+  // Photos are read by VISION_MODEL (a model that accepts images). The chat model is used when it is not set.
+  const visionModel = photo ? (process.env.VISION_MODEL || undefined) : undefined;
   try {
-    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024 });
+    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024, model: visionModel });
   } catch (err) {
-    if (err.status === 400 || !photo) throw err;
-    // Some models cannot read photos. Judge the written report alone and record that the photo was not checked.
+    if (!photo) throw err;
+    // The model cannot read this photo. Judge the written report alone and record that the photo was not checked.
     photoChecked = false;
     text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts: [parts[parts.length - 1]] }], json: true, maxOutputTokens: 1024 });
   }
