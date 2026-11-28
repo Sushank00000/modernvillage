@@ -69,7 +69,8 @@ Rules:
 - Keep answers short, practical and in simple words. Use numbered steps for instructions.
 - If someone may be in danger (fallen or sparking wires, fire, gas leak, injury), first tell them to keep away and to call 112, India's emergency number.
 - Do not invent scheme eligibility, amounts or deadlines. Tell the person to confirm on the official website or at the Gram Panchayat office.
-- You cannot see or change reports. Direct people to the Report a Problem page to file one.`;
+- You cannot see or change reports. Direct people to the Report a Problem page to file one.
+- Plain text only. Do not use markdown symbols such as ** or #. Use simple numbered lines.`;
 
 const ANALYZE_SYSTEM = `You are a safety triage assistant for Indian villages. Respond with ONLY a JSON object, no other text, with these keys:
 - priority: one of "low", "medium", "high", "critical" (critical = immediate danger to life)
@@ -77,7 +78,14 @@ const ANALYZE_SYSTEM = `You are a safety triage assistant for Indian villages. R
 - precautions: array of 3 to 5 short, plain-language immediate safety steps
 - confirmed_category: one of "electrical", "roads", "water", "sanitation", "public_property", "other"
 - safe_message: one short reassuring sentence for the citizen
-- trust_adjustment: integer from -20 to 20. Negative if the report is vague, inconsistent, or the photo does not match the problem. Positive if it is specific and the photo matches. Use 0 if no photo was provided and the report is ordinary.`;
+- trust_adjustment: integer from -20 to 20. Negative if the report is vague, inconsistent, or the photo does not match the problem. Positive if it is specific and the photo matches. Use 0 if no photo was provided and the report is ordinary.
+
+Priority guidance:
+- A road or vehicle accident is at least "high". Use "critical" if anyone may be injured, trapped, or if there is fire, fuel leak or a live wire.
+- Electrical hazards with sparks or fallen live wires are "critical".
+- Potholes or damage with no danger to people are "medium", or "high" if they are on a busy road.
+
+Output only the JSON object, with no markdown.`;
 
 function extractJson(text) {
   const start = text.indexOf('{');
@@ -421,12 +429,16 @@ async function analyze(req, res) {
     text: `Category chosen by reporter: ${category}\nTitle: ${title}\nDescription: ${description || 'N/A'}\n${parts.length ? 'A photo of the problem is attached above.' : 'No photo was attached.'}`,
   });
 
-  const text = await generate({
-    system: ANALYZE_SYSTEM,
-    messages: [{ role: 'user', parts }],
-    json: true,
-    maxOutputTokens: 1024,
-  });
+  let photoChecked = parts.length > 1;
+  let text;
+  try {
+    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024 });
+  } catch (err) {
+    if (err.status === 400 || parts.length === 1) throw err;
+    // Some models cannot read photos. Judge the written report alone and record that the photo was not checked.
+    photoChecked = false;
+    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts: [parts[parts.length - 1]] }], json: true, maxOutputTokens: 1024 });
+  }
   const out = extractJson(text);
   send(res, 200, {
     priority: PRIORITIES.includes(out.priority) ? out.priority : 'medium',
@@ -435,6 +447,7 @@ async function analyze(req, res) {
     confirmed_category: CATEGORIES.includes(out.confirmed_category) ? out.confirmed_category : category,
     safe_message: String(out.safe_message || ''),
     trust_adjustment: Math.max(-20, Math.min(20, Math.round(Number(out.trust_adjustment) || 0))),
+    photo_checked: photoChecked,
     source: 'ai',
     model: aiModel(),
   });
