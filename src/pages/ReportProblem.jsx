@@ -116,6 +116,20 @@ export default function ReportProblem() {
         photoUrl = file_url;
       }
 
+      // 2. AI triage (sees the photo when one was uploaded).
+      const analysis = await base44.integrations.Core.AnalyzeReport({
+        category: form.category,
+        title: form.title,
+        description: form.description,
+        photo_url: photoUrl,
+      });
+
+      if (analysis.photo_match === 'mismatch') {
+        setSubmitError('The photo does not match the title and description. It seems to show something else. Upload a photo of the actual problem, or correct the title and description.');
+        setStep('form');
+        return;
+      }
+
       // 1. Merge into an existing open report of the same category within 100 m.
       let isDuplicate = false;
       let parentReportId = null;
@@ -130,14 +144,6 @@ export default function ReportProblem() {
           status_history: [...(dup.status_history || []), `${new Date().toISOString()} — ${dup.status} — system — Duplicate report merged — cluster now ${duplicateCount}`],
         });
       }
-
-      // 2. AI triage (sees the photo when one was uploaded).
-      const analysis = await base44.integrations.Core.AnalyzeReport({
-        category: form.category,
-        title: form.title,
-        description: form.description,
-        photo_url: photoUrl,
-      });
 
       const finalCategory = analysis.confirmed_category || form.category;
       const routing = DEPARTMENT_MAP[finalCategory] || DEPARTMENT_MAP.other;
@@ -255,7 +261,7 @@ export default function ReportProblem() {
             {geo && <div><DigiPinLink latitude={geo.latitude} longitude={geo.longitude} /></div>}
             <p className="text-xs text-muted-foreground">
               {analysisResult.source === 'ai'
-                ? '🤖 Checked by AI'
+                ? (analysisResult.photo_match === 'match' ? '🤖 Checked by AI: the photo matches the report' : analysisResult.photo_match === 'unclear' ? '🤖 Checked by AI: the photo is unclear, so the panchayat will review it' : analysisResult.photo_match === 'unchecked' ? '🤖 AI checked the written report, but could not look at the photo' : '🤖 Checked by AI')
                 : `🧮 Checked by built-in rules, not AI. The report is still saved.${analysisResult.ai_error ? ` Reason: ${analysisResult.ai_error}` : ''}`}
             </p>
           </div>
