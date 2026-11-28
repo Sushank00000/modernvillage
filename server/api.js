@@ -9,7 +9,8 @@ import { loadEnv } from './env.js';
 import { getStore, DEFAULTS, COLLECTIONS, stripMeta, databaseErrorMessage } from './store.js';
 import { HttpError } from './errors.js';
 import { hashPassword, verifyPassword, validUsername } from './passwords.js';
-import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, maskEmail } from './citizens.js';
+import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, maskEmail, blockActive } from './citizens.js';
+import { loginMember, currentMember, publicMember } from './members.js';
 import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
 import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
 
@@ -192,6 +193,196 @@ async function managerUpdateReport(req, res, id) {
   }
   changes.status_history = history;
   send(res, 200, await store.update('reports', id, changes));
+}
+
+// ---------- panchayat members: messages, strikes, unblocking ----------
+const STRIKE_LIMIT = 3;
+const BLOCK_DAYS = 30;
+
+const activeStrikes = (c) => (c.strikes || []).length - (c.strike_base || 0);
+
+async function memberReportFor(store, member, id) {
+  const report = await store.get('reports', id);
+  if (!report) throw httpError(404, 'Report not found');
+  if (report.panchayat_name !== member.panchayat_name) throw httpError(403, 'This report belongs to another panchayat');
+  if (!report.reporter_citizen_id) throw httpError(400, 'This report has no verified reporter');
+  return report;
+}
+
+async function memberThread(store, report) {
+  const messages = (await store.list('messages', { limit: 1000, sort: 'created_date' }))
+    .filter(m => m.report_id === report.id);
+  const citizen = await store.get('citizens', report.reporter_citizen_id);
+  return {
+    messages,
+    reporter: citizen ? {
+      email_masked: maskEmail(citizen.email),
+      active_strikes: activeStrikes(citizen),
+      blocked_until: blockActive(citizen) ? citizen.blocked_until : null,
+      block_reason: blockActive(citizen) ? citizen.block_reason : '',
+    } : null,
+    struck: Boolean(report.strike_date),
+  };
+}
+
+async function memberLogin(req, res) {
+  const body = await readBody(req);
+  send(res, 200, await loginMember(await getStore(), { panchayat_name: body.panchayat_name, password: body.password }));
+}
+
+async function memberGetThread(req, res, id) {
+  const store = await getStore();
+  const member = await currentMember(req);
+  const report = await memberReportFor(store, member, id);
+  send(res, 200, await memberThread(store, report));
+}
+
+async function memberSendMessage(req, res, id) {
+  const store = await getStore();
+  const member = await currentMember(req);
+  const report = await memberReportFor(store, member, id);
+  const body = await readBody(req);
+  const text = String(body.text || '').trim();
+  if (text.length < 2 || text.length > 1000) throw httpError(400, 'Write a message between 2 and 1000 characters');
+  const now = new Date().toISOString();
+  send(res, 201, await store.insert('messages', {
+    id: crypto.randomUUID(), created_date: now, updated_date: now,
+    report_id: report.id, citizen_id: report.reporter_citizen_id,
+    from: 'panchayat', author: `Panchayat (${member.name})`, text,
+  }));
+}
+
+async function memberStrike(req, res, id) {
+  const store = await getStore();
+  const member = await currentMember(req);
+  const report = await memberReportFor(store, member, id);
+  if (report.strike_date) throw httpError(409, 'This report already has a strike');
+  const body = await readBody(req);
+  const reason = String(body.reason || '').trim();
+  if (reason.length < 5 || reason.length > 300) throw httpError(400, 'Write the reason for the strike (5 to 300 characters)');
+  const citizen = await store.get('citizens', report.reporter_citizen_id);
+  if (!citizen) throw httpError(400, 'Reporter account not found');
+
+  const now = new Date().toISOString();
+  const strikes = [...(citizen.strikes || []), { report_id: report.id, reason, date: now, by: member.name }];
+  const changes = { strikes };
+  const active = strikes.length - (citizen.strike_base || 0);
+  if (active >= STRIKE_LIMIT && !blockActive(citizen)) {
+    changes.blocked_until = new Date(Date.now() + BLOCK_DAYS * 24 * 3600e3).toISOString();
+    changes.block_reason = `${STRIKE_LIMIT} strikes for irrelevant photos. Latest: ${reason}`;
+  }
+  const updated = await store.update('citizens', citizen.id, changes);
+  await store.update('reports', report.id, {
+    strike_date: now, strike_reason: reason, struck_by: member.name,
+    status_history: [...(report.status_history || []), `${now} — ${report.status} — panchayat (${member.name}) — Strike for irrelevant photo: ${reason}`],
+  });
+  // The reporter sees the strike in their messages.
+  await store.insert('messages', {
+    id: crypto.randomUUID(), created_date: now, updated_date: now,
+    report_id: report.id, citizen_id: citizen.id,
+    from: 'panchayat', author: `Panchayat (${member.name})`,
+    text: `Strike recorded for an irrelevant photo: ${reason}`,
+  });
+  send(res, 200, {
+    active_strikes: activeStrikes(updated),
+    blocked_until: blockActive(updated) ? updated.blocked_until : null,
+  });
+}
+
+async function memberUnblock(req, res, citizenId) {
+  const store = await getStore();
+  const member = await currentMember(req);
+  const reports = await store.list('reports', { limit: 1000 });
+  if (!reports.some(r => r.reporter_citizen_id === citizenId && r.panchayat_name === member.panchayat_name)) {
+    throw httpError(403, 'This citizen has no reports in your panchayat');
+  }
+  const citizen = await store.get('citizens', citizenId);
+  if (!citizen) throw httpError(404, 'Not found');
+  if (!blockActive(citizen)) throw httpError(400, 'This account is not blocked');
+  const body = await readBody(req);
+  const reason = String(body.reason || '').trim();
+  if (reason.length < 5 || reason.length > 300) throw httpError(400, 'Write the reason for unblocking (5 to 300 characters)');
+  const now = new Date().toISOString();
+  const log = [...(citizen.unblock_log || []), { date: now, by: member.name, reason }];
+  send(res, 200, await store.update('citizens', citizenId, {
+    blocked_until: null, block_reason: '', strike_base: (citizen.strikes || []).length, unblock_log: log,
+  }));
+}
+
+// The reporter can edit or delete a report only while the panchayat has not started work on it.
+const EDITABLE_CATEGORIES = CATEGORIES;
+
+async function ownOpenReport(store, citizen, id) {
+  const report = await store.get('reports', id);
+  if (!report || report.reporter_citizen_id !== citizen.id) throw httpError(403, 'Only the person who reported can change this');
+  if (report.status !== 'pending' || report.assigned_manager_id || report.resolved_by || report.strike_date) {
+    throw httpError(400, 'The panchayat has started work on this report, so it can no longer be changed');
+  }
+  return report;
+}
+
+async function citizenEditReport(req, res, id) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  const report = await ownOpenReport(store, citizen, id);
+  const body = await readBody(req);
+  const changes = {};
+  if (body.title !== undefined) {
+    const t = String(body.title).trim();
+    if (t.length < 3 || t.length > 200) throw httpError(400, 'Title must be 3 to 200 characters');
+    changes.title = t;
+  }
+  if (body.description !== undefined) changes.description = String(body.description).slice(0, 4000);
+  if (body.location !== undefined) changes.location = String(body.location).slice(0, 200);
+  if (body.reporter_name !== undefined) changes.reporter_name = String(body.reporter_name).slice(0, 100);
+  if (body.category !== undefined) {
+    if (!EDITABLE_CATEGORIES.includes(body.category)) throw httpError(400, 'Choose a valid category');
+    changes.category = body.category;
+  }
+  if (Object.keys(changes).length === 0) throw httpError(400, 'Nothing to change');
+  const now = new Date().toISOString();
+  changes.edited_date = now;
+  changes.status_history = [...(report.status_history || []), `${now} — pending — citizen — Reporter edited the report`];
+  send(res, 200, await store.update('reports', id, changes));
+}
+
+async function citizenDeleteReport(req, res, id) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  await ownOpenReport(store, citizen, id);
+  const thread = (await store.list('messages', { limit: 1000 })).filter(m => m.report_id === id);
+  for (const m of thread) await store.remove('messages', m.id);
+  await store.remove('reports', id);
+  send(res, 200, { deleted: true });
+}
+
+async function citizenMessages(req, res) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  const titles = new Map((await store.list('reports', { limit: 1000 })).map(r => [r.id, r.title]));
+  const rows = (await store.list('messages', { limit: 1000, sort: 'created_date' }))
+    .filter(m => m.citizen_id === citizen.id)
+    .map(m => ({ ...m, report_title: titles.get(m.report_id) || 'Report' }));
+  send(res, 200, rows);
+}
+
+// The reporter may reply once to each panchayat message.
+async function citizenReply(req, res, id) {
+  const store = await getStore();
+  const citizen = await currentCitizen(req, store);
+  const report = await store.get('reports', id);
+  if (!report || report.reporter_citizen_id !== citizen.id) throw httpError(403, 'Only the person who reported can reply');
+  const thread = (await store.list('messages', { limit: 1000, sort: 'created_date' })).filter(m => m.report_id === id);
+  const last = thread[thread.length - 1];
+  if (!last || last.from !== 'panchayat') throw httpError(400, 'You can reply after the panchayat writes to you');
+  const body = await readBody(req);
+  const text = String(body.text || '').trim();
+  if (text.length < 2 || text.length > 1000) throw httpError(400, 'Write a reply between 2 and 1000 characters');
+  const now = new Date().toISOString();
+  send(res, 201, await store.insert('messages', {
+    id: crypto.randomUUID(), created_date: now, updated_date: now,
+    report_id: id, citizen_id: citizen.id, from: 'citizen', author: 'Reporter', text,
+  }));
 }
 
 // ---------- routes ----------
@@ -506,7 +697,8 @@ export async function handleRequest(req, res) {
     if (p.startsWith('/uploads/') && req.method === 'GET') return await serveUpload(p, res);
     if (!p.startsWith('/api/')) return send(res, 404, { error: 'not_found' });
 
-    const [head, sub, third] = p.slice('/api/'.length).split('/').filter(Boolean);
+    const parts = p.slice('/api/'.length).split('/').filter(Boolean);
+    const [head, sub, third] = parts;
     const m = req.method;
 
     // ---------- citizens: phone verification ----------
@@ -523,13 +715,30 @@ export async function handleRequest(req, res) {
         const c = await currentCitizen(req, await getStore());
         return send(res, 200, { id: c.id, email_masked: maskEmail(c.email), phone_masked: maskPhone(c.phone) });
       }
+      if (sub === 'messages' && m === 'GET') return await citizenMessages(req, res);
+      if (sub === 'reports' && third && !parts[3] && m === 'PATCH') return await citizenEditReport(req, res, third);
+      if (sub === 'reports' && third && !parts[3] && m === 'DELETE') return await citizenDeleteReport(req, res, third);
       if (sub === 'reports' && !third && m === 'GET') return await citizenReports(req, res);
+      if (sub === 'reports' && third && parts[3] === 'messages' && m === 'POST') return await citizenReply(req, res, third);
       if (sub === 'reports' && third && url.pathname.endsWith('/confirm') && m === 'POST') {
         return await citizenConfirm(req, res, third);
       }
       return send(res, 404, { error: 'not_found' });
     }
-    if (head === 'citizens') return send(res, 404, { error: 'not_found' });
+    if (head === 'citizens' || head === 'members' || head === 'messages') return send(res, 404, { error: 'not_found' });
+
+    // ---------- panchayat member routes ----------
+    if (head === 'member') {
+      if (sub === 'login' && m === 'POST') return await memberLogin(req, res);
+      if (sub === 'me' && m === 'GET') return send(res, 200, publicMember(await currentMember(req)));
+      if (sub === 'reports' && third && parts[3] === 'messages') {
+        if (m === 'GET') return await memberGetThread(req, res, third);
+        if (m === 'POST') return await memberSendMessage(req, res, third);
+      }
+      if (sub === 'reports' && third && parts[3] === 'strike' && m === 'POST') return await memberStrike(req, res, third);
+      if (sub === 'citizens' && third && parts[3] === 'unblock' && m === 'POST') return await memberUnblock(req, res, third);
+      return send(res, 404, { error: 'not_found' });
+    }
 
     if (head === 'managers') {
       if (!sub && m === 'GET') return await listManagers(url, res);
