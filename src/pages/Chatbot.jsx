@@ -168,7 +168,7 @@ export default function Chatbot() {
               <div className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm ${
                 msg.role === 'user' ? 'rounded-br-sm bg-primary text-primary-foreground' : 'rounded-bl-sm border border-border bg-card'
               }`}>
-                <p className="whitespace-pre-wrap">{msg.content}</p>
+                <p className="whitespace-pre-wrap">{String(msg.content).replace(/\*\*(.+?)\*\*/g, '$1').replace(/^#+\s*/gm, '')}</p>
                 {msg.role === 'assistant' && msg.source !== 'greeting' && (
                   <div className="mt-2 flex items-center gap-3 text-xs opacity-70">
                     <button onClick={() => speakText(msg.content)} className="transition-opacity hover:opacity-100" aria-label="Read aloud">
