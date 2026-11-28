@@ -9,6 +9,7 @@ import { Select } from '@/components/ui/select';
 import ReportCard from '@/components/ReportCard';
 import DashboardStats from '@/components/DashboardStats';
 import ImageZoom from '@/components/ImageZoom';
+import ReporterPanel from '@/components/ReporterPanel';
 import ReportLocationMap from '@/components/ReportLocationMap';
 import EscalationTimer from '@/components/EscalationTimer';
 import { parseServerDate } from '@/lib/dateUtils';
@@ -156,6 +157,8 @@ export default function PanchayatDashboard() {
     sessionStorage.removeItem('panchayat_auth');
     sessionStorage.removeItem('panchayat_name');
     sessionStorage.removeItem('panchayat_email');
+    sessionStorage.removeItem('member_token');
+    sessionStorage.removeItem('member_name');
     navigate('/');
   };
 
@@ -392,6 +395,7 @@ export default function PanchayatDashboard() {
                   )}
 
                   <div className="mb-4 space-y-3">
+                    <ReporterPanel report={selectedReport} onChanged={loadReports} />
                     <div>
                       <label className="mb-1 block text-xs text-muted-foreground">Forward to manager</label>
                       <Select
