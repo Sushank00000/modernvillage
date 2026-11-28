@@ -3,6 +3,7 @@
 // phone number they registered with. The server sets both, and clients cannot change them.
 import crypto from 'node:crypto';
 import { HttpError } from './errors.js';
+import { createSession, subjectFor, endSession } from './sessions.js';
 
 const CODE_TTL_MS = 5 * 60 * 1000;       // a code is valid for 5 minutes
 const RESEND_WAIT_MS = 60 * 1000;        // wait 1 minute between codes
@@ -12,7 +13,6 @@ const SESSION_TTL_MS = 30 * 24 * 3600e3; // citizens stay logged in for 30 days
 const MAX_REPORTS_PER_DAY = 5;           // reports per verified account per day
 
 const otps = new Map();      // email -> { hash, salt, expires, attempts, sentAt, sentTimes[], phone }
-const sessions = new Map();  // token -> { citizenId, expires }
 
 export function normalizeEmail(input) {
   const e = String(input || '').trim().toLowerCase();
@@ -163,23 +163,22 @@ export async function verifyOtp({ email: emailInput, code }, store) {
     citizen = await store.insert('citizens', { id: crypto.randomUUID(), created_date: now, updated_date: now, email, phone: entry.phone });
   }
   assertNotBlocked(citizen);
-  const token = crypto.randomBytes(24).toString('hex');
-  sessions.set(token, { citizenId: citizen.id, expires: Date.now() + SESSION_TTL_MS });
+  const token = await createSession(store, 'citizen', citizen.id, SESSION_TTL_MS);
   return { token, citizen: { id: citizen.id, email_masked: maskEmail(email), phone_masked: maskPhone(citizen.phone) } };
 }
 
 // Returns the logged-in citizen's record, or throws 401.
 export async function currentCitizen(req, store) {
-  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  const session = sessions.get(token);
-  if (!session || session.expires < Date.now()) {
-    sessions.delete(token);
-    throw new HttpError(401, 'Log in with your email to continue');
-  }
-  const citizen = await store.get('citizens', session.citizenId);
+  const id = await subjectFor(store, req, 'citizen');
+  if (!id) throw new HttpError(401, 'Log in with your email to continue');
+  const citizen = await store.get('citizens', id);
   if (!citizen) throw new HttpError(401, 'Log in with your email to continue');
   assertNotBlocked(citizen);
   return citizen;
+}
+
+export async function logoutCitizen(store, req) {
+  await endSession(store, req);
 }
 
 // Each verified account may submit only a few reports per day.
@@ -195,5 +194,4 @@ export async function checkDailyLimit(store, citizenId) {
 // Test helper: forget all codes and sessions.
 export function _resetForTests() {
   otps.clear();
-  sessions.clear();
 }
