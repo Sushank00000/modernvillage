@@ -10,7 +10,9 @@ import { getStore, DEFAULTS, COLLECTIONS, stripMeta, databaseErrorMessage } from
 import { HttpError } from './errors.js';
 import { hashPassword, verifyPassword, validUsername } from './passwords.js';
 import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, maskEmail, blockActive } from './citizens.js';
-import { loginMember, currentMember, publicMember } from './members.js';
+import { loginMember, currentMember, publicMember, logoutMember } from './members.js';
+import { createSession, subjectFor, endSession } from './sessions.js';
+import { logoutCitizen } from './citizens.js';
 import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
 import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
 
@@ -89,7 +91,6 @@ function extractJson(text) {
 // ---------- managers ----------
 // Managers log in with a username and password. Passwords are stored as salted hashes.
 // Sessions are kept in memory and last 12 hours (a server restart signs managers out).
-const managerSessions = new Map();
 
 const publicManager = (m) => ({ id: m.id, name: m.name, username: m.username, panchayat_name: m.panchayat_name, phone: m.phone || '' });
 
@@ -132,21 +133,16 @@ async function managerLogin(req, res) {
   if (!found || !verifyPassword(String(body.password || ''), found.password_hash)) {
     throw httpError(401, 'Wrong username or password');
   }
-  const token = crypto.randomBytes(24).toString('hex');
-  managerSessions.set(token, { managerId: found.id, expires: Date.now() + 12 * 3600e3 });
+  const token = await createSession(store, 'manager', found.id, 12 * 3600e3);
   send(res, 200, { token, manager: publicManager(found) });
 }
 
 // Returns the logged-in manager's record, or throws 401.
 async function currentManager(req) {
-  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  const session = managerSessions.get(token);
-  if (!session || session.expires < Date.now()) {
-    managerSessions.delete(token);
-    throw httpError(401, 'Please log in as a manager again');
-  }
   const store = await getStore();
-  const manager = await store.get('managers', session.managerId);
+  const id = await subjectFor(store, req, 'manager');
+  if (!id) throw httpError(401, 'Please log in as a manager again');
+  const manager = await store.get('managers', id);
   if (!manager || manager.active === false) throw httpError(401, 'Please log in as a manager again');
   return manager;
 }
@@ -707,6 +703,10 @@ export async function handleRequest(req, res) {
         const body = await readBody(req);
         return send(res, 200, await requestOtp({ email: body.email, phone: body.phone }));
       }
+      if (sub === 'logout' && m === 'POST') {
+        await logoutCitizen(await getStore(), req);
+        return send(res, 200, { ok: true });
+      }
       if (sub === 'verify' && m === 'POST') {
         const body = await readBody(req);
         return send(res, 200, await verifyOtp({ email: body.email, code: body.code }, await getStore()));
@@ -730,6 +730,10 @@ export async function handleRequest(req, res) {
     // ---------- panchayat member routes ----------
     if (head === 'member') {
       if (sub === 'login' && m === 'POST') return await memberLogin(req, res);
+      if (sub === 'logout' && m === 'POST') {
+        await logoutMember(await getStore(), req);
+        return send(res, 200, { ok: true });
+      }
       if (sub === 'me' && m === 'GET') return send(res, 200, publicMember(await currentMember(req)));
       if (sub === 'reports' && third && parts[3] === 'messages') {
         if (m === 'GET') return await memberGetThread(req, res, third);
