@@ -38,6 +38,18 @@ export function maskEmail(email) {
   return `${name.slice(0, 2)}***@${domain}`;
 }
 
+export function blockActive(c) {
+  return Boolean(c && c.blocked_until && new Date(c.blocked_until).getTime() > Date.now());
+}
+
+// Throws if the account is blocked (a block comes from repeated strikes for irrelevant photos).
+export function assertNotBlocked(c) {
+  if (blockActive(c)) {
+    const until = new Date(c.blocked_until).toLocaleDateString('en-IN');
+    throw new HttpError(403, `Your account is blocked until ${until}. Reason: ${c.block_reason || 'see the panchayat'}`);
+  }
+}
+
 const hashCode = (code, salt) => crypto.createHash('sha256').update(salt + code).digest('hex');
 
 // Sends the code by email using Brevo's free plan (300 emails a day).
@@ -150,6 +162,7 @@ export async function verifyOtp({ email: emailInput, code }, store) {
     const now = new Date().toISOString();
     citizen = await store.insert('citizens', { id: crypto.randomUUID(), created_date: now, updated_date: now, email, phone: entry.phone });
   }
+  assertNotBlocked(citizen);
   const token = crypto.randomBytes(24).toString('hex');
   sessions.set(token, { citizenId: citizen.id, expires: Date.now() + SESSION_TTL_MS });
   return { token, citizen: { id: citizen.id, email_masked: maskEmail(email), phone_masked: maskPhone(citizen.phone) } };
@@ -165,6 +178,7 @@ export async function currentCitizen(req, store) {
   }
   const citizen = await store.get('citizens', session.citizenId);
   if (!citizen) throw new HttpError(401, 'Log in with your email to continue');
+  assertNotBlocked(citizen);
   return citizen;
 }
 
@@ -183,4 +197,3 @@ export function _resetForTests() {
   otps.clear();
   sessions.clear();
 }
-
