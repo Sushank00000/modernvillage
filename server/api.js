@@ -79,6 +79,10 @@ const ANALYZE_SYSTEM = `You are a safety triage assistant for Indian villages. R
 - confirmed_category: one of "electrical", "roads", "water", "sanitation", "public_property", "other"
 - safe_message: one short reassuring sentence for the citizen
 - trust_adjustment: integer from -20 to 20. Negative if the report is vague, inconsistent, or the photo does not match the problem. Positive if it is specific and the photo matches. Use 0 if no photo was provided and the report is ordinary.
+- photo_match: one of "match", "mismatch", "unclear". Compare the photo with the title and description.
+  "mismatch": the photo clearly shows something different, for example an animal, a person's selfie, food, a room, sky or unrelated scenery, or a title about an accident with no accident in the photo.
+  "unclear": the photo is too dark, blurred or small to tell what it shows.
+  "match": the photo shows the problem described.
 
 Priority guidance:
 - A road or vehicle accident is at least "high". Use "critical" if anyone may be injured, trapped, or if there is fire, fuel leak or a live wire.
@@ -414,43 +418,54 @@ async function chat(req, res) {
   send(res, 200, { reply, source: 'ai', model: aiModel() });
 }
 
-async function analyze(req, res) {
-  const body = await readBody(req);
-  const title = String(body.title || '').slice(0, 200);
-  const description = String(body.description || '').slice(0, 4000);
-  const category = CATEGORIES.includes(body.category) ? body.category : 'other';
+const PHOTO_MATCHES = ['match', 'mismatch', 'unclear', 'no_photo', 'unchecked'];
+
+// Compares the written report (and the photo, when the model can read it) and returns the triage.
+// photo_match: match | mismatch | unclear | no_photo | unchecked (the model could not look at the photo)
+async function checkReport({ category: c, title: t, description: d, photo_url }) {
+  const title = String(t || '').slice(0, 200);
+  const description = String(d || '').slice(0, 4000);
+  const category = CATEGORIES.includes(c) ? c : 'other';
 
   const parts = [];
-  // Send the uploaded photo so the model can compare it with the report.
-  const photo = await photoForAi(body.photo_url);
+  const photo = await photoForAi(photo_url);
   if (photo) parts.push({ type: 'image', mimeType: photo.mimeType, data: photo.data });
   parts.push({
     type: 'text',
-    text: `Category chosen by reporter: ${category}\nTitle: ${title}\nDescription: ${description || 'N/A'}\n${parts.length ? 'A photo of the problem is attached above.' : 'No photo was attached.'}`,
+    text: `Category chosen by reporter: ${category}\nTitle: ${title}\nDescription: ${description || 'N/A'}\n${photo ? 'A photo of the problem is attached above. Compare it with the title and description.' : 'No photo was attached.'}`,
   });
 
-  let photoChecked = parts.length > 1;
+  let photoChecked = Boolean(photo);
   let text;
   try {
     text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024 });
   } catch (err) {
-    if (err.status === 400 || parts.length === 1) throw err;
+    if (err.status === 400 || !photo) throw err;
     // Some models cannot read photos. Judge the written report alone and record that the photo was not checked.
     photoChecked = false;
     text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts: [parts[parts.length - 1]] }], json: true, maxOutputTokens: 1024 });
   }
   const out = extractJson(text);
-  send(res, 200, {
+  let photoMatch = PHOTO_MATCHES.includes(out.photo_match) ? out.photo_match : 'unclear';
+  if (!photo) photoMatch = 'no_photo';
+  else if (!photoChecked) photoMatch = 'unchecked';
+  return {
     priority: PRIORITIES.includes(out.priority) ? out.priority : 'medium',
     priority_reason: String(out.priority_reason || ''),
     precautions: Array.isArray(out.precautions) ? out.precautions.map(String).slice(0, 5) : [],
     confirmed_category: CATEGORIES.includes(out.confirmed_category) ? out.confirmed_category : category,
     safe_message: String(out.safe_message || ''),
     trust_adjustment: Math.max(-20, Math.min(20, Math.round(Number(out.trust_adjustment) || 0))),
+    photo_match: photoMatch,
     photo_checked: photoChecked,
     source: 'ai',
     model: aiModel(),
-  });
+  };
+}
+
+async function analyze(req, res) {
+  const body = await readBody(req);
+  send(res, 200, await checkReport({ category: body.category, title: body.title, description: body.description, photo_url: body.photo_url }));
 }
 
 const SEARCH_QUERIES = [
@@ -654,6 +669,23 @@ async function createCitizenReport(req, res) {
   if (typeof row.title !== 'string' || !row.title.trim()) throw httpError(400, 'Title is required');
   if (!CATEGORIES.includes(row.category)) row.category = 'other';
   if (!PRIORITIES.includes(row.priority)) row.priority = 'medium';
+  // The server checks the photo again, so a mismatched photo cannot be saved by bypassing the form.
+  if (row.photo_url) {
+    let check;
+    try {
+      check = await checkReport({ category: row.category, title: row.title, description: row.description, photo_url: row.photo_url });
+    } catch {
+      check = { photo_match: 'unchecked', photo_checked: false };
+    }
+    if (check.photo_match === 'mismatch') {
+      throw httpError(422, 'The photo does not match the title and description. It seems to show something else. Upload a photo of the actual problem, or correct the title and description.');
+    }
+    row.photo_match = check.photo_match;
+    row.photo_checked = check.photo_checked;
+  } else {
+    row.photo_match = 'no_photo';
+    row.photo_checked = false;
+  }
   send(res, 201, await store.insert('reports', row));
 }
 
