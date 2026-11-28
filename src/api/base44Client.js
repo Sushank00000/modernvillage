@@ -7,6 +7,8 @@ import { analyzeLocal, chatLocal } from '@/lib/localAI';
 import { compressImageToDataUrl } from '@/lib/imageUpload';
 import { getCitizenToken } from '@/lib/citizenSession';
 
+const memberToken = () => sessionStorage.getItem('member_token') || undefined;
+
 const POLL_MS = 4000;
 
 async function request(method, path, body, token) {
@@ -120,6 +122,18 @@ export const base44 = {
     verify: (email, code) => request('POST', '/api/citizen/verify', { email, code }),
     reports: () => request('GET', '/api/citizen/reports', undefined, getCitizenToken()),
     confirm: (id) => request('POST', `/api/citizen/reports/${id}/confirm`, undefined, getCitizenToken()),
+    messages: () => request('GET', '/api/citizen/messages', undefined, getCitizenToken()),
+    reply: (id, text) => request('POST', `/api/citizen/reports/${id}/messages`, { text }, getCitizenToken()),
+    editReport: (id, data) => request('PATCH', `/api/citizen/reports/${id}`, data, getCitizenToken()),
+    deleteReport: (id) => request('DELETE', `/api/citizen/reports/${id}`, undefined, getCitizenToken()),
+  },
+
+  member: {
+    login: (panchayat_name, password) => request('POST', '/api/member/login', { panchayat_name, password }),
+    thread: (id) => request('GET', `/api/member/reports/${id}/messages`, undefined, memberToken()),
+    send: (id, text) => request('POST', `/api/member/reports/${id}/messages`, { text }, memberToken()),
+    strike: (id, reason) => request('POST', `/api/member/reports/${id}/strike`, { reason }, memberToken()),
+    unblock: (citizenId, reason) => request('POST', `/api/member/citizens/${citizenId}/unblock`, { reason }, memberToken()),
   },
 
   managers: {
