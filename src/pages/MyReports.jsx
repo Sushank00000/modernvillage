@@ -1,20 +1,26 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { Loader2, FileText } from 'lucide-react';
+import { Loader2, FileText, Pencil, Trash2 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { base44 } from '@/api/base44Client';
 import AppNav from '@/components/AppNav';
 import ImageZoom from '@/components/ImageZoom';
+import ReporterInbox from '@/components/ReporterInbox';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { timeAgo } from '@/lib/dateUtils';
 import { getCitizen } from '@/lib/citizenSession';
 import { PRIORITY_COLORS, STATUS_COLORS, CAT_ICONS } from '@/lib/reportStyles';
 
-// Shows the reports made by the verified mobile number on this browser's login.
+// The verified reporter's own reports. A report can be edited or deleted only while it is pending
+// and the panchayat has not struck it or started work on it.
 export default function MyReports() {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
+  const [editingId, setEditingId] = useState(null);
+  const [draft, setDraft] = useState({ title: '', description: '', location: '' });
   const [error, setError] = useState('');
   const citizen = getCitizen();
 
@@ -26,17 +32,37 @@ export default function MyReports() {
 
   useEffect(() => { if (citizen) load(); else setLoading(false); }, []);
 
+  const canChange = (r) => r.status === 'pending' && !r.strike_date && !r.assigned_manager_id && !r.resolved_by;
+
   const workDone = async (report) => {
-    setBusyId(report.id);
+    setBusyId(report.id); setError('');
+    try { await base44.citizen.confirm(report.id); await load(); }
+    catch (err) { setError(err.message); }
+    finally { setBusyId(null); }
+  };
+
+  const startEdit = (r) => {
+    setEditingId(r.id);
+    setDraft({ title: r.title || '', description: r.description || '', location: r.location || '' });
     setError('');
+  };
+
+  const saveEdit = async (id) => {
+    setBusyId(id); setError('');
     try {
-      await base44.citizen.confirm(report.id);
+      await base44.citizen.editReport(id, draft);
+      setEditingId(null);
       await load();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusyId(null);
-    }
+    } catch (err) { setError(err.message); }
+    finally { setBusyId(null); }
+  };
+
+  const removeReport = async (r) => {
+    if (!window.confirm('Delete this report? This cannot be undone.')) return;
+    setBusyId(r.id); setError('');
+    try { await base44.citizen.deleteReport(r.id); await load(); }
+    catch (err) { setError(err.message); }
+    finally { setBusyId(null); }
   };
 
   return (
@@ -50,6 +76,8 @@ export default function MyReports() {
           </div>
           <Link to="/report"><Button className="gap-2 bg-primary text-primary-foreground">+ New Report</Button></Link>
         </div>
+
+        {citizen && <ReporterInbox />}
 
         {!citizen ? (
           <div className="py-16 text-center">
@@ -87,12 +115,27 @@ export default function MyReports() {
                         <span className={`rounded-full px-2 py-0.5 text-xs ${STATUS_COLORS[report.status]}`}>{report.status?.replace('_', ' ')}</span>
                       </div>
                     </div>
-                    {report.description && <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{report.description}</p>}
-                    <div className="mt-2 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-                      {report.location && <span>📍 {report.location}</span>}
-                      {report.panchayat_name && <span className="text-blue-700">🏛️ {report.panchayat_name}</span>}
-                      <span>🕐 {report.created_date ? timeAgo(report.created_date) : '-'}</span>
-                    </div>
+
+                    {editingId === report.id ? (
+                      <div className="mt-3 space-y-2">
+                        <Input value={draft.title} onChange={e => setDraft({ ...draft, title: e.target.value })} placeholder="Title" />
+                        <Textarea rows={3} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} placeholder="Description" />
+                        <Input value={draft.location} onChange={e => setDraft({ ...draft, location: e.target.value })} placeholder="Location description" />
+                        <div className="flex gap-2">
+                          <Button size="sm" disabled={busyId === report.id} onClick={() => saveEdit(report.id)} className="bg-primary text-primary-foreground">Save changes</Button>
+                          <Button size="sm" variant="outline" onClick={() => setEditingId(null)}>Cancel</Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {report.description && <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{report.description}</p>}
+                        <div className="mt-2 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
+                          {report.location && <span>📍 {report.location}</span>}
+                          {report.panchayat_name && <span className="text-blue-700">🏛️ {report.panchayat_name}</span>}
+                          <span>🕐 {report.created_date ? timeAgo(report.created_date) : '-'}</span>
+                        </div>
+                      </>
+                    )}
 
                     {report.status === 'resolved' && report.resolved_by === 'panchayat' && (
                       <div className="mt-3 space-y-1 rounded-lg border border-green-200 bg-green-50 p-3 text-xs text-green-800">
@@ -102,12 +145,21 @@ export default function MyReports() {
                       </div>
                     )}
 
-                    {report.status === 'resolved' && !report.resident_confirmed && (
-                      <div className="mt-3">
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {canChange(report) && editingId !== report.id && (
+                        <>
+                          <Button size="sm" variant="outline" onClick={() => startEdit(report)} className="gap-1"><Pencil className="h-3.5 w-3.5" /> Edit</Button>
+                          <Button size="sm" variant="outline" disabled={busyId === report.id} onClick={() => removeReport(report)} className="gap-1 border-red-300 text-red-700"><Trash2 className="h-3.5 w-3.5" /> Delete</Button>
+                        </>
+                      )}
+                      {report.status === 'resolved' && !report.resident_confirmed && (
                         <Button size="sm" variant="outline" disabled={busyId === report.id} onClick={() => workDone(report)} className="border-green-300 text-green-700">
                           {busyId === report.id ? <Loader2 className="h-4 w-4 animate-spin" /> : '✅ Work done'}
                         </Button>
-                      </div>
+                      )}
+                    </div>
+                    {!canChange(report) && report.status === 'pending' && (
+                      <p className="mt-2 text-xs text-muted-foreground">The panchayat has started on this report, so it can no longer be edited or deleted.</p>
                     )}
                     {report.resident_confirmed && (
                       <p className="mt-3 text-xs font-medium text-green-700">You confirmed the work is done. Thank you.</p>
