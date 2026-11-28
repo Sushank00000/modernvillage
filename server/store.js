@@ -12,7 +12,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.join(ROOT, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-export const COLLECTIONS = ['reports', 'comments', 'panchayats', 'schemes', 'files', 'managers', 'citizens'];
+export const COLLECTIONS = ['reports', 'comments', 'panchayats', 'schemes', 'files', 'managers', 'citizens', 'messages'];
 
 export const DEFAULTS = {
   reports: {
@@ -25,6 +25,7 @@ export const DEFAULTS = {
   files: {},
   managers: { active: true },
   citizens: {},
+  messages: {},
 };
 
 export function seedRows(coll, now) {
@@ -92,6 +93,20 @@ function jsonDriver() {
       db[coll].push(row);
       write(db);
       return row;
+    },
+    async delete(coll, id) {
+      const db = read();
+      const before = db[coll].length;
+      db[coll] = db[coll].filter(r => r.id !== id);
+      write(db);
+      return db[coll].length < before;
+    },
+    async remove(coll, id) {
+      const db = read();
+      const before = db[coll].length;
+      db[coll] = db[coll].filter(r => r.id !== id);
+      write(db);
+      return db[coll].length < before;
     },
     async update(coll, id, changes) {
       const db = read();
@@ -207,6 +222,16 @@ async function mysqlDriver() {
     },
 
     insert,
+
+    async delete(coll, id) {
+      const [res] = await pool.query(`DELETE FROM ${table(coll)} WHERE id = ?`, [id]);
+      return res.affectedRows > 0;
+    },
+
+    async remove(coll, id) {
+      const [res] = await pool.query(`DELETE FROM ${table(coll)} WHERE id = ?`, [id]);
+      return res.affectedRows > 0;
+    },
 
     async update(coll, id, changes) {
       const conn = await pool.getConnection();
