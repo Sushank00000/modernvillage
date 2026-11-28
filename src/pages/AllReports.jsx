@@ -153,6 +153,7 @@ export default function AllReports() {
                         <div className="mt-3 space-y-1 rounded-lg border border-green-200 bg-green-50 p-3 text-xs text-green-800">
                           <p className="font-semibold">✅ Work completed{report.resolved_at ? ` on ${new Date(report.resolved_at).toLocaleDateString('en-IN')}` : ''}</p>
                           {report.final_message && <p>{report.final_message}</p>}
+                        {report.resident_confirmed && <p className="font-semibold text-green-800">✅ Confirmed by the reporter</p>}
                         {(report.closing_photo_url || report.resolution_photo_url) && (
                           <ImageZoom src={report.closing_photo_url || report.resolution_photo_url} alt="Work completed" className="mt-2 h-44 w-full rounded-lg object-cover" />
                         )}
