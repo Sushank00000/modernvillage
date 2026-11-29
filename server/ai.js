@@ -62,14 +62,14 @@ export async function generate(opts) {
   }
 }
 
-async function generateOnce({ system, messages, json = false, grounded = false, maxOutputTokens = 1024, model: modelOverride }) {
-  const p = grounded ? groundingProvider() : activeProvider();
+async function generateOnce({ system, messages, json = false, grounded = false, maxOutputTokens = 1024, model: modelOverride, provider: providerOverride }) {
+  const p = providerOverride || (grounded ? groundingProvider() : activeProvider());
   if (!p || !process.env[KEY_VAR[p]]) {
     if (grounded) throw new HttpError(400, 'Live scheme search needs a Gemini or Claude key. Add GEMINI_API_KEY (or ANTHROPIC_API_KEY) to .env.local; the chat can keep using OpenRouter.');
     throw new HttpError(503, 'no_llm');
   }
 
-  const models = [modelOverride || aiModel(p), grounded ? null : process.env.AI_FALLBACK_MODEL].filter(Boolean);
+  const models = [modelOverride || aiModel(p), (grounded || providerOverride) ? null : process.env.AI_FALLBACK_MODEL].filter(Boolean);
   const delays = [1500, 4000];
   let lastError = null;
 
