@@ -12,6 +12,8 @@ import { hashPassword, verifyPassword, validUsername } from './passwords.js';
 import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, maskEmail, blockActive } from './citizens.js';
 import { loginMember, currentMember, publicMember, logoutMember } from './members.js';
 import { createSession, subjectFor, endSession } from './sessions.js';
+import { curatedAnswer, cleanAiReply } from './answers.js';
+import { publicKey, saveSubscription, removeSubscription, notifyNewReport } from './push.js';
 import { logoutCitizen } from './citizens.js';
 import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
 import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
@@ -70,7 +72,8 @@ Rules:
 - If someone may be in danger (fallen or sparking wires, fire, gas leak, injury), first tell them to keep away and to call 112, India's emergency number.
 - Do not invent scheme eligibility, amounts or deadlines. Tell the person to confirm on the official website or at the Gram Panchayat office.
 - You cannot see or change reports. Direct people to the Report a Problem page to file one.
-- Plain text only. Do not use markdown symbols such as ** or #. Use simple numbered lines.`;
+- Plain text only. Do not use markdown symbols such as ** or #. Use simple numbered lines.
+- Write only in the language requested above, using its own script. Never mix in another language, and never show your thinking or any tags.`;
 
 const ANALYZE_SYSTEM = `You are a safety triage assistant for Indian villages. Respond with ONLY a JSON object, no other text, with these keys:
 - priority: one of "low", "medium", "high", "critical" (critical = immediate danger to life)
@@ -414,8 +417,13 @@ async function chat(req, res) {
   }
   const messages = merged.map(m => ({ role: m.role, parts: [{ type: 'text', text: m.content }] }));
 
-  const reply = await generate({ system: CHAT_SYSTEM(lang), messages, maxOutputTokens: 1024 });
-  send(res, 200, { reply, source: 'ai', model: aiModel() });
+  // Common emergencies and questions get checked answers in the chosen language.
+  const lastUser = [...messages].reverse().find(m => m.role === 'user');
+  const checked = curatedAnswer(lastUser?.parts?.[0]?.text || '', body.language);
+  if (checked) return send(res, 200, { reply: checked, source: 'curated' });
+
+  const raw = await generate({ system: CHAT_SYSTEM(lang), messages, maxOutputTokens: 1024 });
+  send(res, 200, { reply: cleanAiReply(raw, body.language), source: 'ai', model: aiModel() });
 }
 
 const PHOTO_MATCHES = ['match', 'mismatch', 'unclear', 'no_photo', 'unchecked'];
@@ -709,7 +717,10 @@ async function createCitizenReport(req, res) {
     row.photo_match = 'no_photo';
     row.photo_checked = false;
   }
-  send(res, 201, await store.insert('reports', row));
+  const saved = await store.insert('reports', row);
+  // Alert everyone who allowed alerts. A failure here never blocks the report.
+  notifyNewReport(store, saved).catch(() => {});
+  send(res, 201, saved);
 }
 
 // The reporter confirms that the work is done. Only the citizen who made the report can do this.
@@ -793,7 +804,20 @@ export async function handleRequest(req, res) {
       }
       return send(res, 404, { error: 'not_found' });
     }
-    if (head === 'citizens' || head === 'members' || head === 'messages') return send(res, 404, { error: 'not_found' });
+    if (head === 'push') {
+      if (sub === 'key' && m === 'GET') return send(res, 200, { key: publicKey() });
+      if (sub === 'subscribe' && m === 'POST') {
+        await saveSubscription(await getStore(), await readBody(req));
+        return send(res, 201, { ok: true });
+      }
+      if (sub === 'unsubscribe' && m === 'POST') {
+        const body = await readBody(req);
+        await removeSubscription(await getStore(), String(body.endpoint || ''));
+        return send(res, 200, { ok: true });
+      }
+      return send(res, 404, { error: 'not_found' });
+    }
+    if (head === 'citizens' || head === 'members' || head === 'messages' || head === 'subscriptions') return send(res, 404, { error: 'not_found' });
 
     // ---------- panchayat member routes ----------
     if (head === 'member') {
