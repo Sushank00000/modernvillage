@@ -94,11 +94,23 @@ function fail(status, data, fallback) {
   return err;
 }
 
+// Every AI request has a time limit, so a slow provider can't leave the page waiting for minutes.
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 25000;
+
 async function postJson(url, headers, body) {
   let r;
   try {
-    r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+    });
   } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      // Too slow: fail now instead of retrying for minutes.
+      throw new HttpError(504, 'The AI service took too long to answer. Please try again in a minute.');
+    }
     // The connection dropped (unstable network, VPN or antivirus). Treat it as temporary so it is retried.
     const network = new HttpError(502, 'Network connection to the AI provider was interrupted. Check the internet connection, VPN or antivirus HTTPS scanning, then try again.');
     network.busy = true;
