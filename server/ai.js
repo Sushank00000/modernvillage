@@ -3,13 +3,14 @@
 // Each provider needs only its own key; the app code never changes.
 import { HttpError } from './errors.js';
 
-const KEY_VAR = { anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY' };
-const MODEL_VAR = { anthropic: 'ANTHROPIC_MODEL', gemini: 'GEMINI_MODEL', openai: 'OPENAI_MODEL' };
-const DEFAULT_MODEL = { anthropic: 'claude-haiku-5-5', gemini: 'gemini-3.8-flash', openai: 'gpt-4o-mini' };
+const KEY_VAR = { anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY', anyapi: 'ANYAPI_API_KEY' };
+const MODEL_VAR = { anthropic: 'ANTHROPIC_MODEL', gemini: 'GEMINI_MODEL', openai: 'OPENAI_MODEL', anyapi: 'ANYAPI_MODEL' };
+const DEFAULT_MODEL = { anthropic: 'claude-haiku-5-5', gemini: 'gemini-3.8-flash', openai: 'gpt-4o-mini', anyapi: 'google/gemma-4-26b-a4b-it:free' };
 const BASE_URL = {
   anthropic: 'https://api.anthropic.com',
   gemini: 'https://generativelanguage.googleapis.com',
   openai: 'https://api.openai.com',
+  anyapi: 'https://api.anyapi.ai/v1',
 };
 const BUSY_MESSAGE = /high demand|overloaded|try again later|rate limit|temporarily unavailable|provider returned error|no endpoints|upstream|capacity/i;
 
@@ -123,7 +124,17 @@ async function postJson(url, headers, body) {
 function callProvider(p, model, opts) {
   if (p === 'anthropic') return callAnthropic(model, opts);
   if (p === 'gemini') return callGemini(model, opts);
-  return callOpenAI(model, opts);
+  if (p === 'anyapi') {
+    // AnyAPI is OpenAI-compatible, with its own key and address (used for photo checks).
+    return callOpenAI(model, opts, {
+      key: process.env.ANYAPI_API_KEY,
+      base: (process.env.ANYAPI_BASE_URL || BASE_URL.anyapi).replace(/\/$/, ''),
+    });
+  }
+  return callOpenAI(model, opts, {
+    key: process.env.OPENAI_API_KEY,
+    base: (process.env.OPENAI_BASE_URL || BASE_URL.openai).replace(/\/$/, ''),
+  });
 }
 
 // ---------- Anthropic (Claude) ----------
@@ -184,8 +195,8 @@ async function callGemini(model, { system, messages, json, grounded, maxOutputTo
 
 // ---------- OpenAI ----------
 
-async function callOpenAI(model, { system, messages, json, maxOutputTokens }) {
-  const base = (process.env.OPENAI_BASE_URL || BASE_URL.openai).replace(/\/$/, '');
+async function callOpenAI(model, { system, messages, json, maxOutputTokens }, cfg) {
+  const base = cfg.base;
   const toPart = (part) => part.type === 'image'
     ? { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.data}` } }
     : { type: 'text', text: part.text };
@@ -199,7 +210,7 @@ async function callOpenAI(model, { system, messages, json, maxOutputTokens }) {
   const body = { model, messages: chatMessages, max_completion_tokens: maxOutputTokens };
 
   const { ok, status, data } = await postJson(`${base}/v1/chat/completions`, {
-    authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+    authorization: `Bearer ${cfg.key}`,
   }, body);
   if (!ok) throw fail(status, data, `AI request failed (${status})`);
   const choice = data.choices?.[0];
