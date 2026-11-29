@@ -447,8 +447,9 @@ async function checkReport({ category: c, title: t, description: d, photo_url })
   let text;
   // Photos are read by VISION_MODEL (a model that accepts images). The chat model is used when it is not set.
   const visionModel = photo ? (process.env.VISION_MODEL || undefined) : undefined;
+  const visionProvider = photo && process.env.VISION_PROVIDER ? process.env.VISION_PROVIDER.toLowerCase() : undefined;
   try {
-    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024, model: visionModel });
+    text = await generate({ system: ANALYZE_SYSTEM, messages: [{ role: 'user', parts }], json: true, maxOutputTokens: 1024, model: visionModel, provider: visionProvider });
   } catch (err) {
     if (!photo) throw err;
     // The model cannot read this photo. Judge the written report alone and record that the photo was not checked.
@@ -604,6 +605,7 @@ async function health(res, url) {
     try {
       const reply = await generate({
         model: process.env.VISION_MODEL || undefined,
+        provider: process.env.VISION_PROVIDER ? process.env.VISION_PROVIDER.toLowerCase() : undefined,
         messages: [{ role: 'user', parts: [
           { type: 'image', mimeType: 'image/png', data: tinyPng },
           { type: 'text', text: 'Is this an image? Reply with the single word OK.' },
