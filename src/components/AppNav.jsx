@@ -2,6 +2,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useState } from 'react';
 import { Home, FileText, MessageSquare, Bell, BookOpen, Menu, X, MapPin, ClipboardList, Globe } from 'lucide-react';
 import NotificationBell from '@/components/NotificationBell';
+import AlertsButton from '@/components/AlertsButton';
 import { base44 } from '@/api/base44Client';
 import { getCitizen, clearCitizen } from '@/lib/citizenSession';
 import { useT, LANGUAGES } from '@/i18n';
@@ -65,6 +66,7 @@ export default function AppNav() {
                 {t('nav.logout')}
               </button>
             )}
+            <AlertsButton />
             <NotificationBell />
             <button className="p-2 md:hidden" onClick={() => setMenuOpen(!menuOpen)} aria-label={t('nav.menu')}>
               {menuOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
