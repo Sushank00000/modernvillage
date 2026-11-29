@@ -1,16 +1,34 @@
-// AI provider switch. Pick one with AI_PROVIDER=anthropic | gemini | openai in .env.local.
-// If AI_PROVIDER is not set, the first provider with a key wins (anthropic, gemini, openai).
+// AI provider switch.
+// Chat: pick one with AI_PROVIDER=anthropic | gemini | openai | requesty in .env.local.
+// If AI_PROVIDER is not set, the first provider with a key wins (anthropic, gemini, openai, requesty).
+// Vision (photo checks): set VISION_PROVIDER and VISION_MODEL. When an image is sent and no
+// explicit provider is passed, the vision provider and model are used instead of the chat ones.
 // Each provider needs only its own key; the app code never changes.
 import { HttpError } from './errors.js';
 
-const KEY_VAR = { anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY', anyapi: 'ANYAPI_API_KEY' };
-const MODEL_VAR = { anthropic: 'ANTHROPIC_MODEL', gemini: 'GEMINI_MODEL', openai: 'OPENAI_MODEL', anyapi: 'ANYAPI_MODEL' };
-const DEFAULT_MODEL = { anthropic: 'claude-haiku-5-5', gemini: 'gemini-3.8-flash', openai: 'gpt-4o-mini', anyapi: 'google/gemma-4-26b-a4b-it:free' };
+const KEY_VAR = {
+  anthropic: 'ANTHROPIC_API_KEY',
+  gemini: 'GEMINI_API_KEY',
+  openai: 'OPENAI_API_KEY',
+  requesty: 'REQUESTY_API_KEY',
+};
+const MODEL_VAR = {
+  anthropic: 'ANTHROPIC_MODEL',
+  gemini: 'GEMINI_MODEL',
+  openai: 'OPENAI_MODEL',
+  requesty: 'REQUESTY_MODEL',
+};
+const DEFAULT_MODEL = {
+  anthropic: 'claude-haiku-5-5',
+  gemini: 'gemini-3.8-flash',
+  openai: 'gpt-4o-mini',
+  requesty: 'google/gemma-4-31b-it',
+};
 const BASE_URL = {
   anthropic: 'https://api.anthropic.com',
   gemini: 'https://generativelanguage.googleapis.com',
   openai: 'https://api.openai.com',
-  anyapi: 'https://api.anyapi.ai/v1',
+  requesty: 'https://router.requesty.ai/v1',
 };
 const BUSY_MESSAGE = /high demand|overloaded|try again later|rate limit|temporarily unavailable|provider returned error|no endpoints|upstream|capacity/i;
 
@@ -33,6 +51,18 @@ export function aiModel(provider = activeProvider()) {
   return provider ? (process.env[MODEL_VAR[provider]] || DEFAULT_MODEL[provider]) : null;
 }
 
+// Vision (photo checks). Falls back to the chat provider when VISION_PROVIDER is not set.
+export function visionProvider() {
+  const requested = (process.env.VISION_PROVIDER || '').trim().toLowerCase();
+  if (KEY_VAR[requested]) return requested;
+  return activeProvider();
+}
+
+export function visionModel(provider = visionProvider()) {
+  if (!provider) return null;
+  return (process.env.VISION_MODEL || '').trim() || aiModel(provider);
+}
+
 // Live web search needs Claude or Gemini. If the chat uses another provider,
 // a Claude or Gemini key is used for search only, when one is set.
 export function groundingProvider() {
@@ -48,7 +78,7 @@ export function groundingProvider() {
  *   parts: { type: 'text', text } | { type: 'image', mimeType, data (base64) }
  * Returns the model's text.
  *   json:     ask for JSON output
- *   grounded: use live web search (Gemini and Claude; not available with OpenAI here)
+ *   grounded: use live web search (Gemini and Claude; not available with OpenAI or Requesty here)
  */
 export async function generate(opts) {
   try {
@@ -57,20 +87,27 @@ export async function generate(opts) {
     return text;
   } catch (err) {
     lastAiError = err.message === 'no_llm'
-      ? 'No AI key found. Set ANTHROPIC_API_KEY, GEMINI_API_KEY or OPENAI_API_KEY in .env.local, then restart npm run dev.'
+      ? 'No AI key found. Set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or REQUESTY_API_KEY in .env.local, then restart npm run dev.'
       : err.message;
     throw err;
   }
 }
 
 async function generateOnce({ system, messages, json = false, grounded = false, maxOutputTokens = 1024, model: modelOverride, provider: providerOverride }) {
-  const p = providerOverride || (grounded ? groundingProvider() : activeProvider());
+  const hasImage = messages.some(m => m.parts.some(x => x.type === 'image'));
+  const useVision = hasImage && !grounded && !providerOverride;
+
+  const p = providerOverride
+    || (grounded ? groundingProvider() : useVision ? visionProvider() : activeProvider());
   if (!p || !process.env[KEY_VAR[p]]) {
-    if (grounded) throw new HttpError(400, 'Live scheme search needs a Gemini or Claude key. Add GEMINI_API_KEY (or ANTHROPIC_API_KEY) to .env.local; the chat can keep using OpenRouter.');
+    if (grounded) throw new HttpError(400, 'Live scheme search needs a Gemini or Claude key. Add GEMINI_API_KEY (or ANTHROPIC_API_KEY) to .env.local; the chat can keep using Requesty.');
     throw new HttpError(503, 'no_llm');
   }
 
-  const models = [modelOverride || aiModel(p), (grounded || providerOverride) ? null : process.env.AI_FALLBACK_MODEL].filter(Boolean);
+  const defaultModel = useVision ? visionModel(p) : aiModel(p);
+  // A text-only fallback model may not accept images, so no fallback for vision requests.
+  const fallback = (grounded || providerOverride || useVision) ? null : process.env.AI_FALLBACK_MODEL;
+  const models = [modelOverride || defaultModel, fallback].filter(Boolean);
   const delays = [1500, 4000];
   let lastError = null;
 
@@ -124,16 +161,18 @@ async function postJson(url, headers, body) {
 function callProvider(p, model, opts) {
   if (p === 'anthropic') return callAnthropic(model, opts);
   if (p === 'gemini') return callGemini(model, opts);
-  if (p === 'anyapi') {
-    // AnyAPI is OpenAI-compatible, with its own key and address (used for photo checks).
+  // Requesty is OpenAI-compatible. REQUESTY_BASE_URL already ends in /v1, so only the path is added.
+  if (p === 'requesty') {
     return callOpenAI(model, opts, {
-      key: process.env.ANYAPI_API_KEY,
-      base: (process.env.ANYAPI_BASE_URL || BASE_URL.anyapi).replace(/\/$/, ''),
+      key: process.env.REQUESTY_API_KEY,
+      base: (process.env.REQUESTY_BASE_URL || BASE_URL.requesty).replace(/\/$/, ''),
+      path: '/chat/completions',
     });
   }
   return callOpenAI(model, opts, {
     key: process.env.OPENAI_API_KEY,
     base: (process.env.OPENAI_BASE_URL || BASE_URL.openai).replace(/\/$/, ''),
+    path: '/v1/chat/completions',
   });
 }
 
@@ -193,10 +232,9 @@ async function callGemini(model, { system, messages, json, grounded, maxOutputTo
   return text;
 }
 
-// ---------- OpenAI ----------
+// ---------- OpenAI-compatible (OpenAI, Requesty) ----------
 
 async function callOpenAI(model, { system, messages, json, maxOutputTokens }, cfg) {
-  const base = cfg.base;
   const toPart = (part) => part.type === 'image'
     ? { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.data}` } }
     : { type: 'text', text: part.text };
@@ -209,7 +247,7 @@ async function callOpenAI(model, { system, messages, json, maxOutputTokens }, cf
   }
   const body = { model, messages: chatMessages, max_completion_tokens: maxOutputTokens };
 
-  const { ok, status, data } = await postJson(`${base}/v1/chat/completions`, {
+  const { ok, status, data } = await postJson(`${cfg.base}${cfg.path}`, {
     authorization: `Bearer ${cfg.key}`,
   }, body);
   if (!ok) throw fail(status, data, `AI request failed (${status})`);
