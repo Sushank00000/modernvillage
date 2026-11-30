@@ -13,7 +13,8 @@ import { requestOtp, verifyOtp, currentCitizen, checkDailyLimit, maskPhone, mask
 import { loginMember, currentMember, publicMember, logoutMember } from './members.js';
 import { createSession, subjectFor, endSession } from './sessions.js';
 import { curatedAnswer, cleanAiReply } from './answers.js';
-import { publicKey, saveSubscription, removeSubscription, notifyNewReport } from './push.js';
+import { publicKey, saveSubscription, removeSubscription, notifyNewReport, notifyCitizen, PANCHAYAT_MESSAGE_ALERT } from './push.js';
+
 import { logoutCitizen } from './citizens.js';
 import { aiConfigured, aiModel, activeProvider, generate, getLastAiError, groundingProvider } from './ai.js';
 import { webSearch, webSearchConfigured, bestMatchUrl } from './search.js';
@@ -256,11 +257,14 @@ async function memberSendMessage(req, res, id) {
   const text = String(body.text || '').trim();
   if (text.length < 2 || text.length > 1000) throw httpError(400, 'Write a message between 2 and 1000 characters');
   const now = new Date().toISOString();
-  send(res, 201, await store.insert('messages', {
+  const saved = await store.insert('messages', {
     id: crypto.randomUUID(), created_date: now, updated_date: now,
     report_id: report.id, citizen_id: report.reporter_citizen_id,
     from: 'panchayat', author: `Panchayat (${member.name})`, text,
-  }));
+  });
+  // Alert only the reporter's phones. A failure here never blocks the message.
+  notifyCitizen(store, report.reporter_citizen_id, PANCHAYAT_MESSAGE_ALERT).catch(() => {});
+  send(res, 201, saved);
 }
 
 async function memberStrike(req, res, id) {
@@ -294,6 +298,7 @@ async function memberStrike(req, res, id) {
     from: 'panchayat', author: `Panchayat (${member.name})`,
     text: `Strike recorded for an irrelevant photo: ${reason}`,
   });
+  notifyCitizen(store, citizen.id, PANCHAYAT_MESSAGE_ALERT).catch(() => {});
   send(res, 200, {
     active_strikes: activeStrikes(updated),
     blocked_until: blockActive(updated) ? updated.blocked_until : null,
@@ -809,7 +814,10 @@ export async function handleRequest(req, res) {
     if (head === 'push') {
       if (sub === 'key' && m === 'GET') return send(res, 200, { key: publicKey() });
       if (sub === 'subscribe' && m === 'POST') {
-        await saveSubscription(await getStore(), await readBody(req));
+        const store = await getStore();
+        // If the browser is logged in to a citizen account, link this phone to that account.
+        const citizenId = await subjectFor(store, req, 'citizen');
+        await saveSubscription(store, await readBody(req), citizenId);
         return send(res, 201, { ok: true });
       }
       if (sub === 'unsubscribe' && m === 'POST') {
