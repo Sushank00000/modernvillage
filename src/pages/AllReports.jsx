@@ -149,6 +149,12 @@ export default function AllReports() {
                         {report.panchayat_name && <span className="font-medium text-blue-700">🏛️ {report.panchayat_name}</span>}
                         {report.reporter_name && <span>👤 {report.reporter_name}</span>}
                         <ContactReporter phone={report.reporter_phone} />
+                        {(report.co_reporters || []).length > 0 && (
+                          <div className="mt-1 space-y-1 text-xs">
+                            <p className="font-medium">👥 {1 + report.co_reporters.length} people reported this problem:</p>
+                            {report.co_reporters.map((c, i) => <ContactReporter key={i} name={c.name} phone={c.phone} />)}
+                          </div>
+                        )}
                         <span>🕐 {report.created_date ? timeAgo(report.created_date) : '-'}</span>
                       </div>
                       {isClosedByPanchayat(report) && (
