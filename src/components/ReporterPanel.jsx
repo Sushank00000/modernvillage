@@ -39,6 +39,12 @@ export default function ReporterPanel({ report, onChanged }) {
 
   return (
     <div className="space-y-3 rounded-xl border border-border p-3 text-xs">
+      {(report.co_reporters || []).length > 0 && (
+        <div className="rounded-lg bg-muted p-2">
+          <p className="font-medium">Also reported by:</p>
+          {report.co_reporters.map((c, i) => <p key={i}>{c.name} · {c.phone}</p>)}
+        </div>
+      )}
       <p className="font-semibold">Reporter and private messages</p>
       {r && (
         <div className="space-y-1 text-muted-foreground">
