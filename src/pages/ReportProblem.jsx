@@ -9,13 +9,13 @@ import { Select } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import AppNav from '@/components/AppNav';
 import PrecautionCard from '@/components/PrecautionCard';
-import DuplicateReportModal from '@/components/DuplicateReportModal';
+import DuplicateJoinModal from '@/components/DuplicateJoinModal';
 import LocationPicker from '@/components/LocationPicker';
 import DigiPinLink from '@/components/DigiPinLink';
 import PanchayatStatus from '@/components/PanchayatStatus';
 import { usePanchayats } from '@/lib/usePanchayats';
 import { stampPhotoWithLocation } from '@/lib/photoWatermark';
-import { getCitizen } from '@/lib/citizenSession';
+import { getCitizen, getCitizenToken } from '@/lib/citizenSession';
 import { haversineMeters, resolvePanchayat, distanceToOffice, officeCovers, formatDistance } from '@/lib/panchayatRouting';
 
 const CATEGORIES = [
@@ -38,6 +38,20 @@ const DEPARTMENT_MAP = {
 
 const EMPTY_FORM = { title: '', description: '', category: '', location: '', reporter_name: '', reporter_phone: '' };
 
+// Sends the report to the server. The server asks first when the same problem is already reported nearby.
+async function createReport(payload) {
+  const token = getCitizenToken();
+  const res = await fetch('/api/reports', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 409 && data.code === 'duplicate') return { duplicate: data.duplicate };
+  if (!res.ok) throw new Error(data.error || `Could not submit the report (${res.status})`);
+  return data;
+}
+
 export default function ReportProblem() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [photoFile, setPhotoFile] = useState(null);
@@ -48,6 +62,7 @@ export default function ReportProblem() {
   const [selectedPanchayatId, setSelectedPanchayatId] = useState('');
   const [analysisResult, setAnalysisResult] = useState(null);
   const [duplicateReport, setDuplicateReport] = useState(null);
+  const [joining, setJoining] = useState(false);
   const panchayatManuallyChosen = useRef(false);
   const navigate = useNavigate();
   const { panchayats, loading: panchayatsLoading, error: panchayatsError, reload: reloadPanchayats } = usePanchayats();
@@ -95,11 +110,6 @@ export default function ReportProblem() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSubmitError('');
-    const dup = await findNearbyDuplicate();
-    if (dup) {
-      setDuplicateReport(dup);
-      return;
-    }
     await proceedWithSubmission(null);
   };
 
@@ -130,23 +140,10 @@ export default function ReportProblem() {
         return;
       }
 
-      // 1. Merge into an existing open report of the same category within 100 m.
-      let isDuplicate = false;
-      let parentReportId = null;
-      let duplicateCount = 0;
-      const dup = knownDuplicate || await findNearbyDuplicate();
-      if (dup) {
-        isDuplicate = true;
-        parentReportId = dup.id;
-        duplicateCount = (dup.duplicate_count || 1) + 1;
-        await base44.entities.Report.update(parentReportId, {
-          duplicate_count: duplicateCount,
-          status_history: [...(dup.status_history || []), `${new Date().toISOString()} — ${dup.status} — system — Duplicate report merged — cluster now ${duplicateCount}`],
-        });
-      }
+      const isDuplicate = false;
+      const parentReportId = null;
+      const duplicateCount = 0;
 
-      const finalCategory = analysis.confirmed_category || form.category;
-      const routing = DEPARTMENT_MAP[finalCategory] || DEPARTMENT_MAP.other;
       const trustScore = Math.max(0, Math.min(100, 50 + (Number(analysis.trust_adjustment) || 0)));
 
       // 3. Panchayat routing from the pin, or the reporter's explicit choice.
@@ -162,7 +159,7 @@ export default function ReportProblem() {
       const assignedOfficial = panchayatEmail || routing.official;
 
       // 4. Save the report.
-      await base44.entities.Report.create({
+      const payload = {
         ...form,
         category: finalCategory,
         photo_url: photoUrl,
@@ -185,7 +182,18 @@ export default function ReportProblem() {
         votes: 0,
         status_history: [`${new Date().toISOString()} — pending — system — Created & auto-routed to ${panchayatName || routing.dept}${routingNote}${isDuplicate ? ` (duplicate of ${parentReportId})` : ''}`],
         ...(geo ? { latitude: geo.latitude, longitude: geo.longitude, location_accuracy_m: geo.accuracy ?? null, location_method: geo.method } : {}),
-      });
+      };
+      const created = await createReport(payload);
+      if (created.duplicate) {
+        setDuplicateReport({ duplicate: created.duplicate, payload });
+        setStep('form');
+        return;
+      }
+      if (created.joined) {
+        alert('Your report was added to the existing report. The panchayat can now contact you too.');
+        navigate('/my-reports');
+        return;
+      }
 
       // 5. Alert the routed official for critical or high priority reports.
       if (analysis.priority === 'critical' || analysis.priority === 'high') {
@@ -396,11 +404,24 @@ export default function ReportProblem() {
         </form>
 
         {duplicateReport && (
-          <DuplicateReportModal
-            report={duplicateReport}
-            onView={() => navigate('/all-reports')}
-            onSubmitAnyway={() => proceedWithSubmission(duplicateReport)}
-            onClose={() => setDuplicateReport(null)}
+          <DuplicateJoinModal
+            duplicate={duplicateReport.duplicate}
+            busy={joining}
+            onJoin={async () => {
+              setJoining(true);
+              try {
+                const res = await createReport({ ...duplicateReport.payload, confirm_join: true });
+                setDuplicateReport(null);
+                if (res.joined) {
+                  alert('Your report was added to the existing report. The panchayat can now contact you too.');
+                  navigate('/my-reports');
+                }
+              } catch (err) {
+                setSubmitError(err.message);
+                setDuplicateReport(null);
+              } finally { setJoining(false); }
+            }}
+            onCancel={() => setDuplicateReport(null)}
           />
         )}
       </div>
