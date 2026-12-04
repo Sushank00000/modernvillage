@@ -144,6 +144,7 @@ export default function ReportProblem() {
       const parentReportId = null;
       const duplicateCount = 0;
 
+      const finalCategory = analysis.confirmed_category || form.category;
       const trustScore = Math.max(0, Math.min(100, 50 + (Number(analysis.trust_adjustment) || 0)));
 
       // 3. Panchayat routing from the pin, or the reporter's explicit choice.
