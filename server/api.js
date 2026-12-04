@@ -686,11 +686,75 @@ async function createRow(coll, req, res) {
 
 // Reports can only be created by a verified citizen. The phone number and citizen id come from the
 // session, so they cannot be typed in by the client.
+// ---------- same problem, same place: attach instead of a new report ----------
+function distanceM(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = (x) => (x * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+// The first open report in the same panchayat, same category, within 100 m.
+async function nearbyOpenReport(store, body) {
+  const lat = Number(body.latitude);
+  const lon = Number(body.longitude);
+  const rows = await store.list('reports', { limit: 1000, sort: 'created_date' });
+  return rows.find(r =>
+    ['pending', 'in_progress'].includes(r.status) && !r.is_duplicate
+    && r.panchayat_name === body.panchayat_name && r.category === body.category
+    && Number.isFinite(Number(r.latitude)) && Number.isFinite(Number(r.longitude))
+    && distanceM(lat, lon, Number(r.latitude), Number(r.longitude)) < 100,
+  ) || null;
+}
+
+// What the person sees before deciding: no phone numbers of other people.
+function duplicateView(r) {
+  return {
+    id: r.id, title: r.title, description: r.description || '', location: r.location || '',
+    category: r.category, status: r.status, photo_url: r.photo_url || '',
+    panchayat_name: r.panchayat_name || '', created_date: r.created_date,
+    reporter_count: 1 + (r.co_reporters || []).length,
+  };
+}
+
+// Adds this person to the existing report, with their name and number.
+async function joinReport(store, parent, citizen, body) {
+  if (parent.reporter_citizen_id === citizen.id || (parent.co_reporters || []).some(c => c.citizen_id === citizen.id)) {
+    throw httpError(400, 'You have already reported this problem');
+  }
+  const now = new Date().toISOString();
+  const co = [...(parent.co_reporters || []), {
+    citizen_id: citizen.id,
+    name: String(body.reporter_name || '').trim().slice(0, 100) || 'Reporter',
+    phone: citizen.phone,
+    date: now,
+  }];
+  const updated = await store.update('reports', parent.id, {
+    co_reporters: co,
+    reporter_count: 1 + co.length,
+    updated_date: now,
+    status_history: [...(parent.status_history || []), `${now} — ${parent.status} — citizen — Another person reported the same problem (now ${1 + co.length} reporters)`],
+  });
+  return { joined: true, report: updated };
+}
+
 async function createCitizenReport(req, res) {
   const store = await getStore();
   const citizen = await currentCitizen(req, store);
   await checkDailyLimit(store, citizen.id);
   const body = stripMeta(await readBody(req));
+  // Same problem, same place: ask first. Only with confirm_join does the person attach to the existing report.
+  if (Number.isFinite(Number(body.latitude)) && Number.isFinite(Number(body.longitude))) {
+    const near = await nearbyOpenReport(store, body);
+    if (near) {
+      if (body.confirm_join !== true) {
+        return send(res, 409, { error: 'Already reported nearby', code: 'duplicate', duplicate: duplicateView(near) });
+      }
+      return send(res, 200, await joinReport(store, near, citizen, body));
+    }
+  }
   const now = new Date().toISOString();
   const row = {
     ...DEFAULTS.reports,
@@ -746,7 +810,7 @@ async function citizenConfirm(req, res, id) {
 async function citizenReports(req, res) {
   const store = await getStore();
   const citizen = await currentCitizen(req, store);
-  const rows = (await store.list('reports', { limit: 1000 })).filter(r => r.reporter_citizen_id === citizen.id);
+  const rows = (await store.list('reports', { limit: 1000 })).filter(r => r.reporter_citizen_id === citizen.id || (r.co_reporters || []).some(c => c.citizen_id === citizen.id));
   send(res, 200, rows);
 }
 
