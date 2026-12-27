@@ -87,17 +87,31 @@ export async function sendEmailCode(email, code) {
     const from = process.env.MAIL_FROM_EMAIL;
     if (!key || !from) throw new HttpError(503, 'Email is not configured on the server yet');
     const base = (process.env.BREVO_BASE_URL || 'https://api.brevo.com').replace(/\/$/, '');
-    const res = await fetch(`${base}/v3/smtp/email`, {
-      method: 'POST',
-      headers: { 'api-key': key, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        sender: { email: from, name: process.env.MAIL_FROM_NAME || 'ModernVillage' },
-        to: [{ email }],
-        subject: 'Your ModernVillage login code',
-        htmlContent: `<p>Your login code is <b>${code}</b>.</p><p>It expires in 5 minutes. If you did not ask for it, you can ignore this email.</p>`,
-      }),
-    });
-    if (!res.ok) throw new HttpError(502, 'Could not send the code. Try again in a minute.');
+    let res;
+    try {
+      res = await fetch(`${base}/v3/smtp/email`, {
+        method: 'POST',
+        headers: { 'api-key': key, 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          sender: { email: from, name: process.env.MAIL_FROM_NAME || 'ModernVillage' },
+          to: [{ email }],
+          subject: 'Your ModernVillage login code',
+          htmlContent: `<p>Your login code is <b>${code}</b>.</p><p>It expires in 5 minutes. If you did not ask for it, you can ignore this email.</p>`,
+        }),
+      });
+    } catch (err) {
+      console.error('[brevo] network error:', err.message);
+      throw new HttpError(502, `Could not reach the email service: ${err.message}`);
+    }
+    if (!res.ok) {
+      // Show Brevo's own reason, so the cause can be fixed directly. The API key is never included.
+      const text = await res.text().catch(() => '');
+      let reason = text;
+      try { reason = JSON.parse(text).message || text; } catch { /* plain text */ }
+      reason = String(reason).slice(0, 300);
+      console.error('[brevo] refused:', res.status, reason);
+      throw new HttpError(502, `Brevo refused the email (${res.status}): ${reason}`);
+    }
     return;
   }
   throw new HttpError(503, 'Email login is not configured on the server yet');
